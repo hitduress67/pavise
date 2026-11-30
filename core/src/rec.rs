@@ -130,6 +130,9 @@ pub struct Stats {
     /// crash keeps the clip leading up to it — the footage that matters most — and
     /// not only the one being written at the moment of impact.
     pub recent: Mutex<Vec<String>>,
+    /// Encoded frames written. Zero after a few seconds means the camera is not
+    /// delivering to the encoder and the pipeline should be rebuilt at a lower size.
+    pub frames: AtomicU64,
 }
 
 impl Stats {
@@ -635,6 +638,7 @@ unsafe fn pump_video(
                     let p = AMediaCodec_getOutputBuffer(codec, idx, &mut out_size);
                     if !p.is_null() {
                         s.write(s.vtrack, p, &info);
+                        stats.frames.fetch_add(1, Ordering::Relaxed);
                         stats.bytes.fetch_add(info.size as u64, Ordering::Relaxed);
                         if s.start_us >= 0 && info.presentationTimeUs - s.start_us >= seg_us {
                             if let Some(done) = seg.take() {
@@ -919,7 +923,14 @@ unsafe fn run_camera(
         sizes.push((1280, 720));
     }
 
-    let mut chosen: Option<(*mut AMediaCodec, *mut ANativeWindow, Session, (i32, i32))> = None;
+    let mut chosen: Option<(
+        *mut AMediaCodec,
+        *mut ANativeWindow,
+        Session,
+        (i32, i32),
+        *mut AMediaFormat,
+        Option<Seg>,
+    )> = None;
     let mut last_err = "encoder setup failed".to_string();
     for (w, h) in sizes {
         let (codec, surface) = match open_encoder(cfg, w, h) {
@@ -949,11 +960,52 @@ unsafe fn run_camera(
             last_err = format!("setRepeatingRequest rejected at {}x{} (status {})", w, h, rep);
             continue;
         }
-        chosen = Some((codec, surface, sess, (w, h)));
+
+        // An emulator HAL (and more than one OEM firmware) happily accepts the
+        // repeating request and then delivers nothing at a size it advertises. Give
+        // it three seconds to produce one frame; if it does not, rebuild smaller.
+        // Without this the app "records" silence for as long as the user lets it.
+        let before = stats.frames.load(Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut probe_vfmt: *mut AMediaFormat = std::ptr::null_mut();
+        let mut probe_seg: Option<Seg> = None;
+        while std::time::Instant::now() < deadline
+            && stats.frames.load(Ordering::Relaxed) == before
+            && !stop.load(Ordering::Acquire)
+        {
+            ALooper_pollOnce(5, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            pump_video(
+                codec,
+                &mut probe_vfmt,
+                std::ptr::null_mut(),
+                &mut probe_seg,
+                cfg,
+                dir,
+                tag,
+                stats,
+            );
+        }
+        if stats.frames.load(Ordering::Relaxed) == before {
+            log::warn(&format!(
+                "{} camera: session accepted but no frames arrived at {}x{} — retrying smaller",
+                tag, w, h
+            ));
+            if let Some(s) = probe_seg.take() {
+                s.close(stats);
+            }
+            sess.close();
+            ANativeWindow_release(surface);
+            AMediaCodec_stop(codec);
+            AMediaCodec_delete(codec);
+            last_err = format!("camera delivered no frames at {}x{}", w, h);
+            continue;
+        }
+        log::info(&format!("{} camera: frames flowing at {}x{}", tag, w, h));
+        chosen = Some((codec, surface, sess, (w, h), probe_vfmt, probe_seg));
         break;
     }
 
-    let (codec, surface, mut sess, used) = match chosen {
+    let (codec, surface, mut sess, used, mut vfmt, mut seg) = match chosen {
         Some(v) => v,
         None => {
             ACameraDevice_close(dev);
@@ -987,8 +1039,6 @@ unsafe fn run_camera(
         // Anything left as `.mp4.part` by a previous kill is unplayable; drop it.
         sweep_parts(dir, 6 * 3600);
 
-        let mut vfmt: *mut AMediaFormat = std::ptr::null_mut();
-        let mut seg: Option<Seg> = None;
         let recording_started = std::time::Instant::now();
         let mut stall_logged = false;
         while !stop.load(Ordering::Acquire) {
