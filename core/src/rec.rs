@@ -20,7 +20,17 @@ const AAC_PROFILE_LC: i32 = 2;
 const AUDIO_SAMPLE_RATE: i32 = 44_100;
 const AUDIO_CHANNELS: i32 = 1;
 const AUDIO_BITRATE: i32 = 64_000;
+/// Deep enough that draining once per video frame cannot overrun the mic.
+const AUDIO_BUFFER_FRAMES: i32 = 4096;
 const NO_TRACK: usize = usize::MAX;
+
+/// How long the encoder dequeue blocks when there is nothing to hand back. Sleeping here is
+/// what keeps the recorder off the CPU: a non-blocking dequeue in a tight loop wakes the
+/// thread hundreds of times a second to do nothing, which is exactly what a phone cannot
+/// afford when the encoder itself is the expensive part.
+const ENCODE_WAIT_US: i64 = 30_000;
+/// Shorter wait while probing, so a pipeline that delivers nothing is noticed promptly.
+const ENCODE_PROBE_WAIT_US: i64 = 10_000;
 
 /// An impact keeps the clip being written plus this many finished ones before it.
 const IMPACT_LOCK_WINDOW: usize = 3;
@@ -347,6 +357,11 @@ impl AudioIn {
         AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY as i32);
         // CAMCORDER disables AGC/denoise: a dashcam should capture what it hears.
         AAudioStreamBuilder_setInputPreset(builder, AAUDIO_INPUT_PRESET_CAMCORDER as i32);
+        // A deep buffer costs latency we do not care about (timestamps come from the frame
+        // counter) and buys headroom: the capture loop drains audio once per encoded video
+        // frame, so without slack between those drains the mic would overrun and drop
+        // samples. ~93 ms at 44.1 kHz.
+        AAudioStreamBuilder_setBufferCapacityInFrames(builder, AUDIO_BUFFER_FRAMES);
 
         let mut stream: *mut AAudioStream = std::ptr::null_mut();
         let r = AAudioStreamBuilder_openStream(builder, &mut stream);
@@ -399,8 +414,9 @@ impl AudioIn {
         })
     }
 
-    /// Pull PCM from the mic, push it through AAC, and emit finished packets.
-    unsafe fn pump(&mut self, seg: &mut Option<Seg>) {
+    /// Pull PCM from the mic, encode it to AAC and emit the finished packets.
+    /// Returns frames read (0 = the mic had nothing ready).
+    unsafe fn pump_once(&mut self, seg: &mut Option<Seg>) -> i32 {
         let frames_per_read = 1024;
         let n = AAudioStream_read(
             self.stream,
@@ -452,6 +468,21 @@ impl AudioIn {
             } else if oi == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED as isize {
                 self.fmt = AMediaCodec_getOutputFormat(self.codec);
             } else {
+                break;
+            }
+        }
+        if n > 0 {
+            n
+        } else {
+            0
+        }
+    }
+
+    /// Empty the mic. Called once per encoded video frame (~30/s), which with the deep
+    /// buffer above keeps up with 44.1 kHz without spinning.
+    unsafe fn drain(&mut self, seg: &mut Option<Seg>) {
+        for _ in 0..8 {
+            if self.pump_once(seg) <= 0 {
                 break;
             }
         }
@@ -604,6 +635,7 @@ unsafe fn pump_video(
     dir: &Path,
     tag: &str,
     stats: &Stats,
+    wait_us: i64,
 ) -> bool {
     let seg_us = cfg.segment_seconds as i64 * 1_000_000;
     let mut saw_frame = false;
@@ -611,7 +643,9 @@ unsafe fn pump_video(
     let mut open_failed_logged = false;
     loop {
         let mut info: AMediaCodecBufferInfo = std::mem::zeroed();
-        let idx = AMediaCodec_dequeueOutputBuffer(codec, &mut info, 0);
+        // Blocks until a frame is encoded or `wait_us` elapses; this sleep is the whole
+        // difference between idling at 30 wakeups/s and spinning at 200.
+        let idx = AMediaCodec_dequeueOutputBuffer(codec, &mut info, wait_us);
 
         if idx >= 0 {
             let idx = idx as usize;
@@ -910,7 +944,9 @@ unsafe fn run_camera(
         let started = sess.start_repeating() == 0;
         if started {
             while !stop.load(Ordering::Acquire) {
-                ALooper_pollOnce(10, std::ptr::null_mut(), std::ptr::null_mut(),
+                // 50 ms: a preview only has to service camera callbacks and surface
+                // swaps, so there is no reason to wake twenty times a second.
+                ALooper_pollOnce(50, std::ptr::null_mut(), std::ptr::null_mut(),
                                  std::ptr::null_mut());
                 if preview.take_dirty() {
                     if !sess.rebuild(dev, std::ptr::null_mut(), preview.current()) {
@@ -995,7 +1031,7 @@ unsafe fn run_camera(
             && stats.frames.load(Ordering::Relaxed) == before
             && !stop.load(Ordering::Acquire)
         {
-            ALooper_pollOnce(5, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            ALooper_pollOnce(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
             pump_video(
                 codec,
                 &mut probe_vfmt,
@@ -1005,6 +1041,7 @@ unsafe fn run_camera(
                 dir,
                 tag,
                 stats,
+                ENCODE_PROBE_WAIT_US,
             );
         }
         let got_frames = stats.frames.load(Ordering::Relaxed) > before;
@@ -1078,7 +1115,9 @@ unsafe fn run_camera(
         let recording_started = std::time::Instant::now();
         let mut stall_logged = false;
         while !stop.load(Ordering::Acquire) {
-            ALooper_pollOnce(5, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            // Non-blocking: drain any pending camera callbacks. The sleeping happens in
+            // pump_video's encoder dequeue, not here.
+            ALooper_pollOnce(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
 
             // A camera that never delivers a frame is indistinguishable from a slow
             // one in the status JSON; say so out loud once.
@@ -1111,21 +1150,21 @@ unsafe fn run_camera(
             }
 
             if let Some(m) = mic.as_mut() {
-                m.pump(&mut seg);
+                m.drain(&mut seg);
             }
             let afmt = mic.as_ref().map(|m| m.fmt).unwrap_or(std::ptr::null_mut());
             // ensure_space() sets the error; stop cleanly instead of writing into a
             // full disk, which would truncate the segment being written.
-            if !pump_video(codec, &mut vfmt, afmt, &mut seg, cfg, dir, tag, stats) {
+            if !pump_video(codec, &mut vfmt, afmt, &mut seg, cfg, dir, tag, stats, ENCODE_WAIT_US) {
                 break;
             }
         }
         if let Some(m) = mic.as_mut() {
-            m.pump(&mut seg);
+            m.drain(&mut seg);
             m.close();
         }
         AMediaCodec_stop(codec);
-        pump_video(codec, &mut vfmt, std::ptr::null_mut(), &mut seg, cfg, dir, tag, stats);
+        pump_video(codec, &mut vfmt, std::ptr::null_mut(), &mut seg, cfg, dir, tag, stats, 0);
         if let Some(s) = seg.take() {
             s.close(stats);
         }

@@ -174,6 +174,18 @@ public class DashcamService extends Service {
 
     private void startRecording(int retention, String mode, String lens,
                                 boolean audio, int segment, int maxAge, File dir) {
+        // Resolution, frame rate and bitrate come from the power profile: the encoder is
+        // the dominant consumer, and 1080p30 costs roughly three times 720p24.
+        String profile = getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
+                .getString("profile", "balanced");
+        int width = 1920, height = 1080, fps = 30, bitrate = 16_000_000;
+        if ("efficient".equals(profile)) {
+            width = 1280; height = 720; fps = 24; bitrate = 6_000_000;
+        } else if ("maximum".equals(profile)) {
+            bitrate = 24_000_000;
+        }
+        final int w = width, h = height, f = fps, br = bitrate;
+
         new Thread(() -> {
             try {
                 JSONObject cfg = new JSONObject();
@@ -181,10 +193,10 @@ public class DashcamService extends Service {
                 cfg.put("segment_seconds", segment);
                 cfg.put("mode", mode);
                 cfg.put("lens", lens);
-                cfg.put("width", 1920);
-                cfg.put("height", 1080);
-                cfg.put("bitrate", 16000000);
-                cfg.put("fps", 30);
+                cfg.put("width", w);
+                cfg.put("height", h);
+                cfg.put("bitrate", br);
+                cfg.put("fps", f);
                 cfg.put("audio", audio);
                 cfg.put("max_age_days", maxAge);
 

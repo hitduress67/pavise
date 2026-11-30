@@ -38,6 +38,7 @@ public class SettingsActivity extends Activity {
 
     private SharedPreferences prefs;
     private TextView retentionBtn, batchBtn, autoDeleteBtn, batteryBtn, pinBtn, thermalRow, keepBtn;
+    private TextView powerHint;
     private TextView locName, locPath, locPath2, locFree, filesCount, filesNewest;
 
     @Override
@@ -111,6 +112,28 @@ public class SettingsActivity extends Activity {
         batchBtn = Ui.button(this, "", Ui.TEXT);
         batchBtn.setOnClickListener(v -> cycleBatch());
         addTop(rec, labelled("Batch duration", batchBtn), 14);
+
+        // The one lever that actually changes how hard the phone works. 1080p30 costs
+        // roughly three times the encoder effort of 720p24, and the encoder is what drains
+        // the battery — the retention window only decides how long the files are kept.
+        TextView powerLabel = Ui.fieldLabel(this, "Power and quality");
+        powerLabel.setPadding(0, Ui.dp(this, 16), 0, 0);
+        rec.addView(powerLabel);
+        int powerIdx = prefs.getString("profile", "balanced").equals("efficient") ? 0
+                : prefs.getString("profile", "balanced").equals("maximum") ? 2 : 1;
+        Ui.Segmented segPower = new Ui.Segmented(this,
+                new String[]{"Efficient", "Balanced", "Maximum"}, powerIdx, i -> {
+                    prefs.edit().putString("profile",
+                            i == 0 ? "efficient" : i == 2 ? "maximum" : "balanced").apply();
+                    Toast.makeText(this, "Takes effect next time recording starts",
+                            Toast.LENGTH_SHORT).show();
+                    render();
+                });
+        addTop(rec, segPower, 8);
+        TextView powerHint = Ui.text(this, "", 10f, Ui.DIM);
+        powerHint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        rec.addView(powerHint);
+        this.powerHint = powerHint;
 
         autoDeleteBtn = Ui.button(this, "", Ui.TEXT);
         autoDeleteBtn.setOnClickListener(v -> editMaxAge());
@@ -640,6 +663,25 @@ public class SettingsActivity extends Activity {
 
     // ------------------------------------------------------------- render
 
+    private static String powerHint(String profile, String mode) {
+        String base;
+        switch (profile) {
+            case "efficient":
+                base = "720p / 24 fps / 6 Mbit/s — about a third of the encoder work of Balanced.";
+                break;
+            case "maximum":
+                base = "1080p / 30 fps / 24 Mbit/s — most detail, hottest and thirstiest.";
+                break;
+            default:
+                base = "1080p / 30 fps / 16 Mbit/s — the default balance of detail and battery.";
+                break;
+        }
+        if ("both".equals(mode)) {
+            base += " Both cameras roughly doubles the power draw.";
+        }
+        return base;
+    }
+
     private void render() {
         retentionBtn.setText(prefs.getInt("retention", 15) + " min");
         int seg = prefs.getInt("segment", 60);
@@ -650,6 +692,10 @@ public class SettingsActivity extends Activity {
                 : "Allow background recording");
         pinBtn.setText(AppLock.isSet(this) ? "Change PIN" : "Set a PIN");
         keepBtn.setText("Keep the last " + prefs.getInt("retention", 15) + " min");
+        if (powerHint != null) {
+            powerHint.setText(powerHint(prefs.getString("profile", "balanced"),
+                    prefs.getString("mode", "back")));
+        }
 
         int t = Thermal.status(this);
         String tLine = "Device thermal status: " + Thermal.label(t);
