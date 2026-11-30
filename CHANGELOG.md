@@ -52,6 +52,26 @@ device, so this stays 0.x (see "Versioning" in the README).
 
 ### Changed
 
+- **The camera pipeline now records on a real Android runtime.** The emulator smoke test
+  installs the app, presses Start, and the engine writes and finalises MP4s (1.6 MB per
+  60 s batch at 720p; three segments in the CI run). Fixes that got it there:
+  - The Activity's scheduled preview-engine start could fire between the Start tap and the
+    service coming up; two clients then opened the same camera and the HAL disconnected
+    one, after which the recorder polled a dead device and wrote nothing. The service now
+    calls `nativeStopPreview()` (which joins its threads) before opening the cameras, and
+    the Activity refuses to start a preview while a recording start is in flight.
+  - A lost camera is now an error the user sees ("taken over by another app or the
+    system"), not silence — the device-state callbacks used to be empty no-ops.
+  - The request template is a fallback axis, not a constant: `TEMPLATE_RECORD` first, then
+    `TEMPLATE_PREVIEW` at the same size. Preview-only sessions use `TEMPLATE_PREVIEW`,
+    which is what they should always have used.
+  - After starting the session the engine probes for a frame for eight seconds and falls
+    back to the next candidate (size, then template) if none arrives. The last candidate is
+    kept running rather than giving up, so a slow start still records. The emulator needs
+    this: it advertises 1080p and only streams 720p.
+  - Pipeline instrumentation on logcat from native code: engine start (with
+    `preview=false`), encoder format ready, first frame, segment open/close with sizes,
+    per-code dequeue errors, camera error callbacks, and a 15 s stall warning.
 - Versioning reset to a public 0.x series (`versionCode` 8 → 9, so it still upgrades
   over earlier local builds). Everything up to and including the last private build
   (1.7.0) was never published.

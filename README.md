@@ -78,9 +78,10 @@ libraries lazily, so an `.so` that calls `ACameraManager_*` without linking
 `libcamera2ndk` builds cleanly and dies at `System.loadLibrary` on the device.
 
 CI runs three jobs: the host tests + signed APK (`build.yml`), and a **runtime smoke
-test** on an Android emulator with a virtual camera scene (`emulator.yml`) that
-installs the app, records for ~25 s and fails unless finalised MP4s land in the
-output directory.
+test** on an Android 11 emulator (`emulator.yml`) that installs the app, presses the real
+Start button through `adb input tap`, records for ~110 s and fails unless the engine's own
+logcat reports finalised segments. Screenshots, full logcat and the engine log are
+uploaded as artifacts on every run, pass or fail.
 
 ### Verification status
 
@@ -88,15 +89,20 @@ output directory.
 |---|---|
 | Rust compiles for arm64-v8a and x86_64 | verified |
 | Undefined symbols resolve (147/147) | verified |
-| JNI exports match the Java natives (11/11) | verified |
-| Host unit tests | verified (8/8) |
+| JNI exports match the Java natives (12/12) | verified |
+| Host unit tests | verified (10/10) |
 | Signed APK, v2 + v3, zip-aligned | verified |
-| Camera2 → MediaCodec → MediaMuxer on an emulator | CI job, see badge |
+| **Camera2 → MediaCodec → MediaMuxer records real files** | **verified on an Android 11 emulator: 3 MP4s finalised (1.6 MB per 60 s batch at 720p)** |
+| Segment rotation, `.part` → `.mp4` finalisation, retention sweep | exercised in that same run |
 | Two cameras at once on a phone that supports concurrency | **not verified on hardware** |
+| Impact lock / keep-last-N-minutes on hardware | **not verified on hardware** |
 | Background survival overnight (Doze, OEM killers) | **not verified on hardware** |
+| Thermal guard on a real phone | **not verified on hardware** |
 
-Pavise has not yet recorded a frame on a physical phone. The camera pipeline is the
-one thing a build host cannot prove; until it runs on a device this stays 0.x.
+The camera pipeline has run for real, but only on an emulator: the virtual camera is not
+a phone sensor, concurrency is not exercised, and no hardware encoder or thermal
+behaviour is involved. It stays 0.x until a physical device has recorded both cameras
+through a full loop.
 
 ## Versioning
 
