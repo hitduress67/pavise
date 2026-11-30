@@ -18,14 +18,24 @@ jobs:
         with:
           targets: aarch64-linux-android
 
-      - name: Android SDK packages
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK, platform and build-tools
+      - name: Android SDK + NDK
         run: |
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager --install "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0" > /dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          echo "SDK=$SDK"
+          if ls -d "$SDK"/ndk/* >/dev/null 2>&1; then
+            echo "NDK already on the runner: $(ls "$SDK/ndk" | tr '\n' ' ')"
+          else
+            SDKM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)
+            echo "installing NDK via $SDKM"
+            yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+            "$SDKM" --install "ndk;27.0.12077973" > /dev/null
+          fi
+          # build.sh discovers the newest NDK, platform and build-tools itself;
+          # fail loudly now if the image is missing one of them.
+          ls -d "$SDK"/platforms/android-* "$SDK"/build-tools/* > /dev/null
+          echo "platform: $(ls -d "$SDK"/platforms/android-* | tail -1)"
+          echo "build-tools: $(ls -d "$SDK"/build-tools/* | tail -1)"
 
       - name: Host unit tests (no device needed)
         run: cd core && cargo test --release
