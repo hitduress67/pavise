@@ -118,6 +118,16 @@ if [ "${CLOSED:-0}" -lt 1 ]; then
   echo "FAIL: no segment was finalised — camera or encoder produced no frames"
   FAIL=1
 fi
+# Audio is on by default, so a segment without the AAC track is a regression, not a setting.
+# MediaMuxer fixes its track list at start(), which makes this easy to lose silently.
+if ! echo "$TRACKS" | grep -q "video+audio"; then
+  if grep -q "microphone unavailable" pavise-*.txt 2>/dev/null; then
+    echo "WARN: no mic on this emulator — audio track not expected"
+  else
+    echo "FAIL: segments were written without an audio track"
+    FAIL=1
+  fi
+fi
 if grep -qE "UnsatisfiedLinkError|FATAL EXCEPTION|Fatal signal" logcat-*.txt 2>/dev/null; then
   echo "FAIL: crash or missing native symbol"
   grep -hE -A6 "UnsatisfiedLinkError|FATAL EXCEPTION|Fatal signal" logcat-*.txt | head -40

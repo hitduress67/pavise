@@ -3,6 +3,17 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.9.5 — the first segment carries sound
+
+- **Fixed: every segment was written video-only.** The 8 s frame probe introduced in 0.9.3
+  opened a segment on the first encoded frame — about half a second *before* the microphone
+  had even opened — and `MediaMuxer` fixes its track list at `start()`. Since the track list is
+  per-muxer, every later segment inherited it: silent recordings. The probe now counts frames
+  without opening files; segments are created only by the recording loop, after the AAC format
+  is primed.
+- The emulator smoke test now **fails if a segment has no audio track** (unless the device
+  reported no microphone), because this class of bug is invisible in a file count.
+
 ## 0.9.4 — sound in every segment
 
 - **Fixed: segments could be written video-only.** `MediaMuxer` fixes its track list at
