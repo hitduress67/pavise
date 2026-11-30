@@ -1,0 +1,944 @@
+//! Recording engine: Camera2 NDK -> MediaCodec (H.264) + AAudio/MediaCodec (AAC)
+//! -> AMediaMuxer, with time-based batch segmentation and a retention ring on disk.
+use std::ffi::{c_void, CString};
+use std::fs::{self, File};
+use std::os::fd::AsRawFd;
+use std::os::raw::c_int;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use ndk_sys::*;
+
+use crate::cams;
+use crate::util::{free_bytes, lock, now_secs, stamp, sweep, sweep_parts};
+
+const COLOR_FORMAT_SURFACE: i32 = 0x7F00_0789; // AMEDIACODEC__COLOR_FormatSurface
+const AAC_PROFILE_LC: i32 = 2;
+const AUDIO_SAMPLE_RATE: i32 = 44_100;
+const AUDIO_CHANNELS: i32 = 1;
+const AUDIO_BITRATE: i32 = 64_000;
+const NO_TRACK: usize = usize::MAX;
+
+/// An impact keeps the clip being written plus this many finished ones before it.
+const IMPACT_LOCK_WINDOW: usize = 3;
+/// Below this the engine evicts the ring aggressively instead of just rotating.
+const LOW_SPACE_BYTES: u64 = 220 * 1024 * 1024;
+/// Below this, after eviction still failed, recording stops rather than writing
+/// a truncated MP4 that no player can open.
+const MIN_SPACE_BYTES: u64 = 40 * 1024 * 1024;
+/// Recently finished segments remembered for the impact lock window.
+const RECENT_CAP: usize = 8;
+
+// --- Camera2 state callbacks -------------------------------------------
+// Some OEM firmwares dereference these, so they must be real functions
+// rather than null pointers in a zeroed struct.
+unsafe extern "C" fn on_device_disconnected(_ctx: *mut c_void, _dev: *mut ACameraDevice) {}
+unsafe extern "C" fn on_device_error(_ctx: *mut c_void, _dev: *mut ACameraDevice, _e: c_int) {}
+unsafe extern "C" fn on_session_state(_ctx: *mut c_void, _s: *mut ACameraCaptureSession) {}
+
+fn device_state_callbacks() -> ACameraDevice_StateCallbacks {
+    ACameraDevice_StateCallbacks {
+        context: std::ptr::null_mut(),
+        onDisconnected: Some(on_device_disconnected),
+        onError: Some(on_device_error),
+    }
+}
+
+fn session_state_callbacks() -> ACameraCaptureSession_stateCallbacks {
+    ACameraCaptureSession_stateCallbacks {
+        context: std::ptr::null_mut(),
+        onClosed: Some(on_session_state),
+        onReady: Some(on_session_state),
+        onActive: Some(on_session_state),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Cfg {
+    pub retention_minutes: u32,
+    pub segment_seconds: u32,
+    pub mode: String, // back | front | both
+    pub lens: String, // normal | wide
+    pub width: i32,
+    pub height: i32,
+    pub bitrate: i32,
+    pub fps: i32,
+    pub audio: bool,
+    /// 0 = keep until the ring evicts it.
+    pub max_age_days: u32,
+    /// Open the cameras for a live view only: no encoder, no files.
+    pub preview_only: bool,
+}
+
+impl Cfg {
+    pub fn from_json(v: &serde_json::Value) -> Cfg {
+        let g = |k: &str, d: i64| v.get(k).and_then(|x| x.as_i64()).unwrap_or(d);
+        Cfg {
+            retention_minutes: g("retention_minutes", 15).clamp(1, 1440) as u32,
+            segment_seconds: g("segment_seconds", 60).clamp(5, 900) as u32,
+            mode: v.get("mode").and_then(|x| x.as_str()).unwrap_or("back").to_string(),
+            lens: v.get("lens").and_then(|x| x.as_str()).unwrap_or("normal").to_string(),
+            width: g("width", 1920) as i32,
+            height: g("height", 1080) as i32,
+            bitrate: g("bitrate", 16_000_000) as i32,
+            fps: g("fps", 30) as i32,
+            audio: v.get("audio").and_then(|x| x.as_bool()).unwrap_or(true),
+            max_age_days: g("max_age_days", 0).clamp(0, 3650) as u32,
+            preview_only: v
+                .get("preview_only")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+        }
+    }
+    fn keep_segments(&self) -> usize {
+        ((self.retention_minutes as usize * 60) / self.segment_seconds.max(1) as usize) + 1
+    }
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub running: AtomicBool,
+    pub active: AtomicU64,
+    pub segments: AtomicU64,
+    pub bytes: AtomicU64,
+    pub last_file: Mutex<String>,
+    pub error: Mutex<String>,
+    /// Paths of segments that finished writing, drained by Java when the user has
+    /// chosen a Storage Access Framework folder (the engine cannot write there directly).
+    pub closed: Mutex<Vec<String>>,
+    /// Bumped whenever an impact is detected. Segments opened before the current
+    /// generation are renamed to `*_lock.mp4` when they close, which excludes them
+    /// from the retention sweep entirely.
+    pub protect_gen: AtomicU64,
+    /// Free space dropped below the guard; the UI shows a warning.
+    pub low_space: AtomicBool,
+    /// How many clips have been locked in this session (impact or manual).
+    pub locked: AtomicU64,
+    /// Newest finished segments, oldest first. `protect()` locks these as well, so a
+    /// crash keeps the clip leading up to it — the footage that matters most — and
+    /// not only the one being written at the moment of impact.
+    pub recent: Mutex<Vec<String>>,
+}
+
+impl Stats {
+    pub fn set_error(&self, e: impl Into<String>) {
+        if let Ok(mut g) = self.error.lock() {
+            *g = e.into();
+        }
+    }
+
+    /// Mark the currently-recording segment(s) and the recent ones for protection.
+    pub fn protect(&self) {
+        self.protect_gen.fetch_add(1, Ordering::AcqRel);
+
+        let recent: Vec<String> = self.recent.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut newly = 0u64;
+        for p in recent.iter().rev().take(IMPACT_LOCK_WINDOW) {
+            if lock(Path::new(p)).is_some() {
+                newly += 1;
+            }
+        }
+        if newly > 0 {
+            self.locked.fetch_add(newly, Ordering::Relaxed);
+        }
+    }
+
+    fn note_closed(&self, path: &Path) {
+        let s = path.to_string_lossy().into_owned();
+        if let Ok(mut q) = self.closed.lock() {
+            q.push(s.clone());
+        }
+        if let Ok(mut r) = self.recent.lock() {
+            r.push(s);
+            if r.len() > RECENT_CAP {
+                let drop = r.len() - RECENT_CAP;
+                r.drain(..drop);
+            }
+        }
+    }
+}
+
+fn dir_of(p: &Path) -> PathBuf {
+    p.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+}
+
+struct Seg {
+    muxer: *mut AMediaMuxer,
+    vtrack: usize,
+    atrack: usize,
+    _file: File,
+    path: PathBuf,
+    start_us: i64,
+    /// Generation captured when this segment opened; see Stats::protect_gen.
+    gen: u64,
+}
+
+impl Seg {
+    unsafe fn open(
+        vfmt: *mut AMediaFormat,
+        afmt: *mut AMediaFormat,
+        dir: &Path,
+        tag: &str,
+        gen: u64,
+    ) -> Option<Seg> {
+        // Written as `.mp4.part` and renamed once the muxer has written its moov
+        // atom. A process kill mid-segment therefore leaves an obviously
+        // incomplete `.part` file instead of a `.mp4` that no player can open.
+        let path = dir.join(format!("PAVISE_{}_{}.mp4.part", stamp(now_secs()), tag));
+        let file = File::create(&path).ok()?;
+        let muxer = AMediaMuxer_new(file.as_raw_fd(), OutputFormat::AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
+        if muxer.is_null() {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        let v = AMediaMuxer_addTrack(muxer, vfmt);
+        if v < 0 {
+            AMediaMuxer_delete(muxer);
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        let mut atrack = NO_TRACK;
+        if !afmt.is_null() {
+            let a = AMediaMuxer_addTrack(muxer, afmt);
+            if a >= 0 {
+                atrack = a as usize;
+            }
+        }
+        if AMediaMuxer_start(muxer).0 != 0 {
+            AMediaMuxer_delete(muxer);
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        Some(Seg {
+            muxer,
+            vtrack: v as usize,
+            atrack,
+            _file: file,
+            path,
+            start_us: -1,
+            gen,
+        })
+    }
+
+    /// Rebase a sample onto this segment's timeline and write it.
+    unsafe fn write(&mut self, track: usize, data: *const u8, info: &AMediaCodecBufferInfo) {
+        if track == NO_TRACK || data.is_null() || self.muxer.is_null() {
+            return;
+        }
+        if self.start_us < 0 {
+            self.start_us = info.presentationTimeUs;
+        }
+        let mut w = *info;
+        w.presentationTimeUs = (info.presentationTimeUs - self.start_us).max(0);
+        AMediaMuxer_writeSampleData(self.muxer, track, data, &w);
+    }
+
+    unsafe fn close(self, stats: &Stats) {
+        AMediaMuxer_stop(self.muxer);
+        AMediaMuxer_delete(self.muxer);
+
+        // 1) finalise: `.mp4.part` -> `.mp4`, so the file is complete and playable.
+        let mut path = self.path.clone();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if let Some(base) = name.strip_suffix(".part") {
+                let done = dir_of(&path).join(base);
+                if fs::rename(&path, &done).is_ok() {
+                    path = done;
+                }
+            }
+        }
+
+        // 2) an impact during this segment bumped the generation: lock it. A file
+        //    named `_lock.mp4` is skipped by the sweep and by the ring eviction.
+        if stats.protect_gen.load(Ordering::Acquire) != self.gen {
+            if let Some(locked) = lock(&path) {
+                stats.locked.fetch_add(1, Ordering::Relaxed);
+                path = locked;
+            }
+        }
+
+        stats.segments.fetch_add(1, Ordering::Relaxed);
+        stats.note_closed(&path);
+        if let Ok(mut g) = stats.last_file.lock() {
+            *g = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+        }
+    }
+}
+
+/// AAudio microphone -> AAC encoder. Owned by the camera thread so it shares the
+/// same ALooper tick and writes into the same segment.
+struct AudioIn {
+    stream: *mut AAudioStream,
+    codec: *mut AMediaCodec,
+    fmt: *mut AMediaFormat,
+    frames: i64,
+    pcm: Vec<u8>,
+}
+
+impl AudioIn {
+    unsafe fn open() -> Option<AudioIn> {
+        let mut builder: *mut AAudioStreamBuilder = std::ptr::null_mut();
+        if AAudio_createStreamBuilder(&mut builder) != 0 || builder.is_null() {
+            return None;
+        }
+        AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT as i32);
+        AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+        AAudioStreamBuilder_setSampleRate(builder, AUDIO_SAMPLE_RATE);
+        AAudioStreamBuilder_setChannelCount(builder, AUDIO_CHANNELS);
+        AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY as i32);
+        // CAMCORDER disables AGC/denoise: a dashcam should capture what it hears.
+        AAudioStreamBuilder_setInputPreset(builder, AAUDIO_INPUT_PRESET_CAMCORDER as i32);
+
+        let mut stream: *mut AAudioStream = std::ptr::null_mut();
+        let r = AAudioStreamBuilder_openStream(builder, &mut stream);
+        AAudioStreamBuilder_delete(builder);
+        if r != 0 || stream.is_null() {
+            return None;
+        }
+
+        let mime = CString::new("audio/mp4a-latm").ok()?;
+        let fmt = AMediaFormat_new();
+        AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime.as_ptr());
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_SAMPLE_RATE, AUDIO_SAMPLE_RATE);
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_CHANNEL_COUNT, AUDIO_CHANNELS);
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_BIT_RATE, AUDIO_BITRATE);
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_AAC_PROFILE, AAC_PROFILE_LC);
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 16_384);
+
+        let codec = AMediaCodec_createEncoderByType(mime.as_ptr());
+        if codec.is_null() {
+            AMediaFormat_delete(fmt);
+            AAudioStream_close(stream);
+            return None;
+        }
+        let cfg = AMediaCodec_configure(
+            codec,
+            fmt,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            AMEDIACODEC_CONFIGURE_FLAG_ENCODE as u32,
+        );
+        AMediaFormat_delete(fmt);
+        if cfg.0 != 0 || AMediaCodec_start(codec).0 != 0 {
+            AMediaCodec_delete(codec);
+            AAudioStream_close(stream);
+            return None;
+        }
+        if AAudioStream_requestStart(stream) != 0 {
+            AMediaCodec_stop(codec);
+            AMediaCodec_delete(codec);
+            AAudioStream_close(stream);
+            return None;
+        }
+
+        Some(AudioIn {
+            stream,
+            codec,
+            fmt: std::ptr::null_mut(),
+            frames: 0,
+            pcm: vec![0u8; 4096 * AUDIO_CHANNELS as usize * 2],
+        })
+    }
+
+    /// Pull PCM from the mic, push it through AAC, and emit finished packets.
+    unsafe fn pump(&mut self, seg: &mut Option<Seg>) {
+        let frames_per_read = 1024;
+        let n = AAudioStream_read(
+            self.stream,
+            self.pcm.as_mut_ptr() as *mut c_void,
+            frames_per_read,
+            0,
+        );
+        if n > 0 {
+            let bytes = n as usize * AUDIO_CHANNELS as usize * 2;
+            let pts = self.frames * 1_000_000 / AUDIO_SAMPLE_RATE as i64;
+            self.frames += n as i64;
+
+            let idx = AMediaCodec_dequeueInputBuffer(self.codec, 0);
+            if idx >= 0 {
+                let mut cap: usize = 0;
+                let buf = AMediaCodec_getInputBuffer(self.codec, idx as usize, &mut cap);
+                if !buf.is_null() && cap >= bytes {
+                    std::ptr::copy_nonoverlapping(self.pcm.as_ptr(), buf, bytes);
+                    AMediaCodec_queueInputBuffer(
+                        self.codec,
+                        idx as usize,
+                        0,
+                        bytes,
+                        pts as u64,
+                        0,
+                    );
+                } else if !buf.is_null() {
+                    // Not enough room: hand the buffer back empty rather than truncating.
+                    AMediaCodec_queueInputBuffer(self.codec, idx as usize, 0, 0, 0, 0);
+                }
+            }
+        }
+
+        loop {
+            let mut info: AMediaCodecBufferInfo = std::mem::zeroed();
+            let oi = AMediaCodec_dequeueOutputBuffer(self.codec, &mut info, 0);
+            if oi >= 0 {
+                let idx = oi as usize;
+                let is_csd =
+                    (info.flags as i32) & (AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG as i32) != 0;
+                if !is_csd && info.size > 0 {
+                    if let Some(s) = seg.as_mut() {
+                        let mut olen: usize = 0;
+                        let p = AMediaCodec_getOutputBuffer(self.codec, idx, &mut olen);
+                        s.write(s.atrack, p, &info);
+                    }
+                }
+                AMediaCodec_releaseOutputBuffer(self.codec, idx, false);
+            } else if oi == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED as isize {
+                self.fmt = AMediaCodec_getOutputFormat(self.codec);
+            } else {
+                break;
+            }
+        }
+    }
+
+    unsafe fn close(&mut self) {
+        AAudioStream_requestStop(self.stream);
+        AAudioStream_close(self.stream);
+        self.stream = std::ptr::null_mut();
+        AMediaCodec_stop(self.codec);
+        AMediaCodec_delete(self.codec);
+        self.codec = std::ptr::null_mut();
+    }
+}
+
+pub struct Recorder {
+    stop: Arc<AtomicBool>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl Recorder {
+    pub fn start(
+        cfg: Cfg,
+        dir: PathBuf,
+        stats: Arc<Stats>,
+        preview_back: Arc<PreviewCtl>,
+        preview_front: Arc<PreviewCtl>,
+    ) -> Result<Recorder, String> {
+        if let Err(e) = fs::create_dir_all(&dir) {
+            return Err(format!("cannot create output dir: {}", e));
+        }
+        let cams = cams::enumerate();
+        if cams.is_empty() {
+            return Err("no cameras reported by Camera2".into());
+        }
+
+        let mut targets: Vec<(String, &'static str)> = Vec::new();
+        if cfg.mode == "back" || cfg.mode == "both" {
+            match cams::pick(&cams, cams::FACING_BACK, &cfg.lens) {
+                Some(c) => targets.push((c.id, "back")),
+                None => return Err("no back camera available".into()),
+            }
+        }
+        if cfg.mode == "front" || cfg.mode == "both" {
+            match cams::pick(&cams, cams::FACING_FRONT, "normal") {
+                Some(c) => targets.push((c.id, "front")),
+                None => return Err("no front camera available".into()),
+            }
+        }
+        if targets.is_empty() {
+            return Err("no camera selected".into());
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        stats.active.store(targets.len() as u64, Ordering::Release);
+        stats.running.store(true, Ordering::Release);
+
+        let mut handles = Vec::new();
+        for (id, tag) in targets {
+            let stop = stop.clone();
+            let stats = stats.clone();
+            let cfg = cfg.clone();
+            let dir = dir.clone();
+            let preview = if tag == "front" {
+                preview_front.clone()
+            } else {
+                preview_back.clone()
+            };
+            // One mic per device: with two pipelines only the rear one captures
+            // audio, otherwise the second AAudio open fails (or doubles the sound).
+            let want_audio = cfg.audio && tag != "front";
+            handles.push(std::thread::spawn(move || {
+                let r = unsafe {
+                    run_camera(&cfg, &id, tag, &dir, &stop, &stats, &preview, want_audio)
+                };
+                if let Err(e) = r {
+                    stats.set_error(format!("{} camera: {}", tag, e));
+                }
+                if stats.active.fetch_sub(1, Ordering::AcqRel) <= 1 {
+                    stats.running.store(false, Ordering::Release);
+                }
+            }));
+        }
+        Ok(Recorder { stop, handles })
+    }
+
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::Release);
+        for h in self.handles {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Rotate/evict when the disk runs low. Returns false when the engine must stop:
+/// below `MIN_SPACE_BYTES` a muxer write would fail mid-segment and leave a file
+/// no player can open, which is worse than stopping.
+fn ensure_space(dir: &Path, keep: usize, tag: &str, max_age_days: u32, stats: &Stats) -> bool {
+    let mut free = free_bytes(dir);
+    if free == u64::MAX {
+        return true;
+    }
+    if free >= LOW_SPACE_BYTES {
+        stats.low_space.store(false, Ordering::Release);
+        return true;
+    }
+
+    stats.low_space.store(true, Ordering::Release);
+    let mut k = keep;
+    for _ in 0..4 {
+        if free >= LOW_SPACE_BYTES {
+            break;
+        }
+        k = (k / 2).max(2);
+        sweep(dir, k, tag, max_age_days);
+        free = free_bytes(dir);
+    }
+
+    if free < MIN_SPACE_BYTES {
+        stats.set_error(format!(
+            "storage full ({} MB free) — recording stopped to protect the clips already saved",
+            free / (1024 * 1024)
+        ));
+        return false;
+    }
+    true
+}
+
+unsafe fn pump_video(
+    codec: *mut AMediaCodec,
+    vfmt: &mut *mut AMediaFormat,
+    afmt: *mut AMediaFormat,
+    seg: &mut Option<Seg>,
+    cfg: &Cfg,
+    dir: &Path,
+    tag: &str,
+    stats: &Stats,
+) -> bool {
+    let seg_us = cfg.segment_seconds as i64 * 1_000_000;
+    loop {
+        let mut info: AMediaCodecBufferInfo = std::mem::zeroed();
+        let idx = AMediaCodec_dequeueOutputBuffer(codec, &mut info, 0);
+
+        if idx >= 0 {
+            let idx = idx as usize;
+            let is_csd = (info.flags as i32) & (AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG as i32) != 0;
+            if !is_csd && info.size > 0 && !vfmt.is_null() {
+                if seg.is_none() {
+                    // A segment needs both track formats up front; the video format
+                    // arrives first, so audio is safe to attach once `afmt` is known.
+                    *seg = Seg::open(*vfmt, afmt, dir, tag, stats.protect_gen.load(Ordering::Acquire));
+                }
+                if let Some(s) = seg.as_mut() {
+                    let mut out_size: usize = 0;
+                    let p = AMediaCodec_getOutputBuffer(codec, idx, &mut out_size);
+                    if !p.is_null() {
+                        s.write(s.vtrack, p, &info);
+                        stats.bytes.fetch_add(info.size as u64, Ordering::Relaxed);
+                        if s.start_us >= 0 && info.presentationTimeUs - s.start_us >= seg_us {
+                            if let Some(done) = seg.take() {
+                                done.close(stats);
+                            }
+                            *seg = Seg::open(*vfmt, afmt, dir, tag, stats.protect_gen.load(Ordering::Acquire));
+                            sweep(dir, cfg.keep_segments(), tag, cfg.max_age_days);
+                            if !ensure_space(dir, cfg.keep_segments(), tag, cfg.max_age_days, stats) {
+                                AMediaCodec_releaseOutputBuffer(codec, idx, false);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            AMediaCodec_releaseOutputBuffer(codec, idx, false);
+        } else if idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED as isize {
+            *vfmt = AMediaCodec_getOutputFormat(codec);
+        } else {
+            break;
+        }
+    }
+    true
+}
+
+
+/// Preview surface handle shared with the camera thread.
+/// Holds a raw `ANativeWindow*` (as usize) so the engine can attach a preview
+/// output to the same capture session that feeds the encoder.
+pub struct PreviewCtl {
+    win: Mutex<Option<usize>>,
+    dirty: AtomicBool,
+}
+
+impl PreviewCtl {
+    pub fn new() -> Arc<PreviewCtl> {
+        Arc::new(PreviewCtl {
+            win: Mutex::new(None),
+            dirty: AtomicBool::new(false),
+        })
+    }
+
+    /// `None` detaches (the Activity's SurfaceView is going away).
+    pub fn set(&self, win: Option<usize>) {
+        let _ = self.swap(win);
+    }
+
+    /// Replace the handle, returning the previous one so the caller can release it.
+    pub fn swap(&self, win: Option<usize>) -> Option<usize> {
+        let mut old = None;
+        if let Ok(mut g) = self.win.lock() {
+            old = *g;
+            *g = win;
+        }
+        self.dirty.store(true, Ordering::Release);
+        old
+    }
+
+    fn current(&self) -> usize {
+        self.win.lock().ok().and_then(|g| *g).unwrap_or(0)
+    }
+
+    fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Everything a capture session owns. Kept in one place so it can be torn down
+/// and rebuilt when the preview surface comes or goes.
+struct Session {
+    container: *mut ACaptureSessionOutputContainer,
+    enc_out: *mut ACaptureSessionOutput,
+    enc_tgt: *mut ACameraOutputTarget,
+    pv_out: *mut ACaptureSessionOutput,
+    pv_tgt: *mut ACameraOutputTarget,
+    session: *mut ACameraCaptureSession,
+    request: *mut ACaptureRequest,
+}
+
+impl Session {
+    unsafe fn build(
+        dev: *mut ACameraDevice,
+        enc: *mut ANativeWindow,
+        preview_win: usize,
+    ) -> Option<Session> {
+        let mut s = Session {
+            container: std::ptr::null_mut(),
+            enc_out: std::ptr::null_mut(),
+            enc_tgt: std::ptr::null_mut(),
+            pv_out: std::ptr::null_mut(),
+            pv_tgt: std::ptr::null_mut(),
+            session: std::ptr::null_mut(),
+            request: std::ptr::null_mut(),
+        };
+
+        if ACaptureSessionOutputContainer_create(&mut s.container).0 != 0 {
+            return None;
+        }
+        if !enc.is_null() {
+            if ACaptureSessionOutput_create(enc, &mut s.enc_out).0 != 0
+                || ACaptureSessionOutputContainer_add(s.container, s.enc_out).0 != 0
+                || ACameraOutputTarget_create(enc, &mut s.enc_tgt).0 != 0
+            {
+                s.close();
+                return None;
+            }
+        }
+
+        let pv = preview_win as *mut ANativeWindow;
+        if !pv.is_null() {
+            if ACaptureSessionOutput_create(pv, &mut s.pv_out).0 == 0
+                && ACaptureSessionOutputContainer_add(s.container, s.pv_out).0 == 0
+            {
+                if ACameraOutputTarget_create(pv, &mut s.pv_tgt).0 != 0 {
+                    s.pv_tgt = std::ptr::null_mut();
+                }
+            } else {
+                if !s.pv_out.is_null() {
+                    ACaptureSessionOutput_free(s.pv_out);
+                    s.pv_out = std::ptr::null_mut();
+                }
+            }
+        }
+
+        let scb = session_state_callbacks();
+        if ACameraDevice_createCaptureSession(dev, s.container, &scb, &mut s.session).0 != 0
+            || ACameraDevice_createCaptureRequest(
+                dev,
+                ACameraDevice_request_template::TEMPLATE_RECORD,
+                &mut s.request,
+            )
+            .0 != 0
+        {
+            s.close();
+            return None;
+        }
+        if !s.enc_tgt.is_null() && ACaptureRequest_addTarget(s.request, s.enc_tgt).0 != 0 {
+            s.close();
+            return None;
+        }
+        if s.enc_tgt.is_null() && s.pv_tgt.is_null() {
+            s.close();
+            return None;
+        }
+        if !s.pv_tgt.is_null() && ACaptureRequest_addTarget(s.request, s.pv_tgt).0 != 0 {
+            // Preview rejected: keep recording rather than failing the session.
+            ACameraOutputTarget_free(s.pv_tgt);
+            s.pv_tgt = std::ptr::null_mut();
+        }
+        Some(s)
+    }
+
+    unsafe fn start_repeating(&mut self) -> i32 {
+        let mut seq: i32 = 0;
+        ACameraCaptureSession_setRepeatingRequest(
+            self.session,
+            std::ptr::null_mut(),
+            1,
+            &mut self.request,
+            &mut seq,
+        )
+        .0
+    }
+
+    unsafe fn rebuild(
+        &mut self,
+        dev: *mut ACameraDevice,
+        enc: *mut ANativeWindow,
+        preview_win: usize,
+    ) -> bool {
+        self.close();
+        match Session::build(dev, enc, preview_win) {
+            Some(ns) => {
+                *self = ns;
+                self.start_repeating() == 0
+            }
+            None => false,
+        }
+    }
+
+    unsafe fn close(&mut self) {
+        if !self.session.is_null() {
+            ACameraCaptureSession_stopRepeating(self.session);
+            ACameraCaptureSession_close(self.session);
+            self.session = std::ptr::null_mut();
+        }
+        if !self.request.is_null() {
+            ACaptureRequest_free(self.request);
+            self.request = std::ptr::null_mut();
+        }
+        if !self.enc_tgt.is_null() {
+            ACameraOutputTarget_free(self.enc_tgt);
+            self.enc_tgt = std::ptr::null_mut();
+        }
+        if !self.pv_tgt.is_null() {
+            ACameraOutputTarget_free(self.pv_tgt);
+            self.pv_tgt = std::ptr::null_mut();
+        }
+        if !self.container.is_null() {
+            ACaptureSessionOutputContainer_free(self.container);
+            self.container = std::ptr::null_mut();
+        }
+        if !self.enc_out.is_null() {
+            ACaptureSessionOutput_free(self.enc_out);
+            self.enc_out = std::ptr::null_mut();
+        }
+        if !self.pv_out.is_null() {
+            ACaptureSessionOutput_free(self.pv_out);
+            self.pv_out = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe fn run_camera(
+    cfg: &Cfg,
+    cam_id: &str,
+    tag: &str,
+    dir: &Path,
+    stop: &AtomicBool,
+    stats: &Stats,
+    preview: &PreviewCtl,
+    want_audio: bool,
+) -> Result<(), String> {
+    ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS as i32);
+
+    let mgr = ACameraManager_create();
+    if mgr.is_null() {
+        return Err("ACameraManager_create failed".into());
+    }
+
+    let cid = CString::new(cam_id).map_err(|_| "bad camera id".to_string())?;
+    let mut dev: *mut ACameraDevice = std::ptr::null_mut();
+    let cbs = device_state_callbacks();
+    if ACameraManager_openCamera(mgr, cid.as_ptr(), &cbs as *const _ as *mut _, &mut dev).0 != 0
+        || dev.is_null()
+    {
+        ACameraManager_delete(mgr);
+        return Err("openCamera failed (in use or denied)".into());
+    }
+
+    // --- preview-only: no encoder, no files, just a live view ----------
+    if cfg.preview_only {
+        let mut sess = match Session::build(dev, std::ptr::null_mut(), preview.current()) {
+            Some(s) => s,
+            None => {
+                ACameraDevice_close(dev);
+                ACameraManager_delete(mgr);
+                return Err("preview session setup failed".into());
+            }
+        };
+        let started = sess.start_repeating() == 0;
+        if started {
+            while !stop.load(Ordering::Acquire) {
+                ALooper_pollOnce(10, std::ptr::null_mut(), std::ptr::null_mut(),
+                                 std::ptr::null_mut());
+                if preview.take_dirty() {
+                    if !sess.rebuild(dev, std::ptr::null_mut(), preview.current()) {
+                        break;
+                    }
+                }
+            }
+        }
+        sess.close();
+        ACameraDevice_close(dev);
+        ACameraManager_delete(mgr);
+        return if started { Ok(()) } else { Err("preview rejected".into()) };
+    }
+
+    // --- video encoder -------------------------------------------------
+    let mime = CString::new("video/avc").unwrap();
+    let fmt = AMediaFormat_new();
+    AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime.as_ptr());
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, cfg.width);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, cfg.height);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_BIT_RATE, cfg.bitrate);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, cfg.fps);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 1);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FORMAT_SURFACE);
+
+    let codec = AMediaCodec_createEncoderByType(mime.as_ptr());
+    if codec.is_null() {
+        AMediaFormat_delete(fmt);
+        ACameraDevice_close(dev);
+        ACameraManager_delete(mgr);
+        return Err("no H.264 encoder".into());
+    }
+    let mut surface: *mut ANativeWindow = std::ptr::null_mut();
+    let bad = AMediaCodec_configure(codec, fmt, std::ptr::null_mut(), std::ptr::null_mut(),
+                                    AMEDIACODEC_CONFIGURE_FLAG_ENCODE as u32).0 != 0
+        || AMediaCodec_createInputSurface(codec, &mut surface).0 != 0
+        || surface.is_null();
+    AMediaFormat_delete(fmt);
+    if bad {
+        AMediaCodec_delete(codec);
+        ACameraDevice_close(dev);
+        ACameraManager_delete(mgr);
+        return Err("encoder configure failed".into());
+    }
+    AMediaCodec_start(codec);
+
+    // --- microphone ----------------------------------------------------
+    // Only one pipeline owns the mic: a phone has one input stream, and a second
+    // AAudio open either fails or records the same sound twice. In `both` mode the
+    // rear file carries the audio, the front file is video-only.
+    let mut mic = if want_audio { AudioIn::open() } else { None };
+    if want_audio && mic.is_none() {
+        stats.set_error(format!("{} camera: microphone unavailable", tag));
+    }
+
+    // --- session -------------------------------------------------------
+    let mut sess = match Session::build(dev, surface, preview.current()) {
+        Some(s) => s,
+        None => {
+            if let Some(m) = mic.as_mut() {
+                m.close();
+            }
+            ANativeWindow_release(surface);
+            AMediaCodec_stop(codec);
+            AMediaCodec_delete(codec);
+            ACameraDevice_close(dev);
+            ACameraManager_delete(mgr);
+            return Err("capture session setup failed".into());
+        }
+    };
+
+    let rep = sess.start_repeating();
+    let mut started = rep == 0;
+    if !started {
+        stats.set_error(format!(
+            "{} camera: setRepeatingRequest rejected (status {})",
+            tag, rep
+        ));
+    }
+
+    if started {
+        // Anything left as `.mp4.part` by a previous kill is unplayable; drop it.
+        sweep_parts(dir, 6 * 3600);
+
+        let mut vfmt: *mut AMediaFormat = std::ptr::null_mut();
+        let mut seg: Option<Seg> = None;
+        while !stop.load(Ordering::Acquire) {
+            ALooper_pollOnce(5, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+
+            // The preview surface appears/disappears with the Activity. Leaving a
+            // dead window in the session would tear recording down, so rebuild.
+            if preview.take_dirty() {
+                if !sess.rebuild(dev, surface, preview.current()) {
+                    stats.set_error(format!("{} camera: preview reattach failed", tag));
+                }
+            }
+
+            if let Some(m) = mic.as_mut() {
+                m.pump(&mut seg);
+            }
+            let afmt = mic.as_ref().map(|m| m.fmt).unwrap_or(std::ptr::null_mut());
+            // ensure_space() sets the error; stop cleanly instead of writing into a
+            // full disk, which would truncate the segment being written.
+            if !pump_video(codec, &mut vfmt, afmt, &mut seg, cfg, dir, tag, stats) {
+                break;
+            }
+        }
+        if let Some(m) = mic.as_mut() {
+            m.pump(&mut seg);
+            m.close();
+        }
+        AMediaCodec_stop(codec);
+        pump_video(codec, &mut vfmt, std::ptr::null_mut(), &mut seg, cfg, dir, tag, stats);
+        if let Some(s) = seg.take() {
+            s.close(stats);
+        }
+        sweep(dir, cfg.keep_segments(), tag, cfg.max_age_days);
+    }
+
+    // --- teardown (reverse of setup) -----------------------------------
+    sess.close();
+    ANativeWindow_release(surface);
+    AMediaCodec_delete(codec);
+    ACameraDevice_close(dev);
+    ACameraManager_delete(mgr);
+
+    if started {
+        Ok(())
+    } else {
+        Err("setRepeatingRequest rejected".into())
+    }
+}

@@ -1,0 +1,418 @@
+package com.pavise.dashcam;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.net.Uri;
+import android.os.Build;
+import android.os.IBinder;
+import android.provider.DocumentsContract;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Keeps the recording engine alive while the app is backgrounded.
+ *
+ * All camera/encoder work happens in Rust. This class owns the Android foreground
+ * service, the wake lock, and — when the user picked a Storage Access Framework
+ * folder — moving finished segments out of staging into that folder.
+ */
+public class DashcamService extends Service {
+
+    public static final String ACTION_START = "com.pavise.dashcam.START";
+    public static final String ACTION_STOP = "com.pavise.dashcam.STOP";
+
+    private static final String TAG = "Pavise";
+    private static final String CHAN = "pavise_recording";
+    private static final int NOTIF_ID = 0x9A11;
+
+    public static volatile boolean isRunning = false;
+    public static volatile long startedAt = 0L;
+    /** Set by the thermal watcher so the UI can explain why recording stopped. */
+    public static volatile String thermalNote = "";
+
+    private android.os.PowerManager.WakeLock wakeLock;
+    private volatile boolean migrating;
+    private Thread migrator;
+    private Thread thermals;
+    private volatile boolean watchingThermals;
+    private int retention = 15;
+    private int segment = 60;
+    private ImpactMonitor impact;
+
+    // ------------------------------------------------------------ lifecycle
+
+    @Override
+    public IBinder onBind(Intent i) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent != null && intent.getAction() != null
+                ? intent.getAction() : ACTION_START;
+
+        if (ACTION_STOP.equals(action)) {
+            // startForegroundService() obliges us to post a notification within ~5s
+            // even when we are about to stop; skipping it throws RemoteServiceException.
+            startInForeground("Stopping");
+            stopRecording();
+            return START_NOT_STICKY;
+        }
+
+        startInForeground("Loop buffer active");
+        acquireWakeLock();
+
+        retention = intent != null ? intent.getIntExtra("retention", 15) : 15;
+        String mode = intent != null ? intent.getStringExtra("mode") : "back";
+        String lens = intent != null ? intent.getStringExtra("lens") : "normal";
+        boolean audio = intent == null || intent.getBooleanExtra("audio", true);
+        segment = intent != null ? Math.max(5, intent.getIntExtra("segment", 60)) : 60;
+        int maxAge = intent != null ? intent.getIntExtra("max_age_days", 0) : 0;
+        if (mode == null) mode = "back";
+        if (lens == null) lens = "normal";
+
+        File dir = Storage.writeDir(this);
+        if (!dir.exists() && !dir.mkdirs()) {
+            Log.e(TAG, "cannot create " + dir);
+            stopRecording();
+            return START_NOT_STICKY;
+        }
+
+        startedAt = System.currentTimeMillis();
+        thermalNote = "";
+        startRecording(retention, mode, lens, audio, segment, maxAge, dir);
+        if (Storage.current(this).saf) startMigrator();
+        startThermalWatch();
+
+        // Optional crash detection: protect the clip being written so the ring
+        // buffer cannot overwrite the one that matters.
+        int level = getSharedPreferences(Storage.PREFS, MODE_PRIVATE).getInt("impact", 0);
+        impact = ImpactMonitor.start(this, level, () -> {
+            try {
+                NativeBridge.nativeProtectCurrent();
+                Log.i(TAG, "impact detected — current batch locked");
+            } catch (Throwable t) {
+                Log.w(TAG, "impact lock failed", t);
+            }
+        });
+
+        // STICKY: if the OS does reclaim us despite the foreground service, restart
+        // rather than silently ending the loop.
+        return START_STICKY;
+    }
+
+    /**
+     * Swiping the app off the recents list must not stop recording — that is the
+     * whole point of a dashcam. With stopWithTask=false the system keeps us alive,
+     * and this hook exists so the behaviour is explicit.
+     */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+    }
+
+    private void startInForeground(String text) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
+            NotificationChannel ch = new NotificationChannel(
+                    CHAN, "Dashcam recording", NotificationManager.IMPORTANCE_LOW);
+            ch.setShowBadge(false);
+            nm.createNotificationChannel(ch);
+        }
+
+        PendingIntent pi = PendingIntent.getActivity(this, 0,
+                new Intent(this, MainActivity.class),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent stopPi = PendingIntent.getService(this, 1,
+                new Intent(this, DashcamService.class).setAction(ACTION_STOP),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification.Builder nb = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CHAN)
+                : new Notification.Builder(this);
+
+        String where = Storage.current(this).label;
+        nb.setContentTitle("Pavise is recording")
+                .setContentText(text + " · " + where)
+                .setSmallIcon(android.R.drawable.presence_video_online)
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(
+                        android.R.drawable.ic_media_pause, "Stop", stopPi).build());
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, nb.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
+        } else {
+            startForeground(NOTIF_ID, nb.build());
+        }
+    }
+
+    private void startRecording(int retention, String mode, String lens,
+                                boolean audio, int segment, int maxAge, File dir) {
+        new Thread(() -> {
+            try {
+                JSONObject cfg = new JSONObject();
+                cfg.put("retention_minutes", retention);
+                cfg.put("segment_seconds", segment);
+                cfg.put("mode", mode);
+                cfg.put("lens", lens);
+                cfg.put("width", 1920);
+                cfg.put("height", 1080);
+                cfg.put("bitrate", 16000000);
+                cfg.put("fps", 30);
+                cfg.put("audio", audio);
+                cfg.put("max_age_days", maxAge);
+
+                boolean ok = NativeBridge.nativeStart(cfg.toString(), dir.getAbsolutePath());
+                isRunning = ok;
+                if (!ok) {
+                    Log.e(TAG, "nativeStart refused: " + NativeBridge.nativeStatus());
+                    stopRecording();
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "startRecording failed", t);
+                isRunning = false;
+                stopRecording();
+            }
+        }, "pavise-start").start();
+    }
+
+    // ------------------------------------------------------- SAF migration
+
+    /**
+     * The Rust engine writes to a plain directory, so when the user chose a SAF
+     * folder we stage segments in app storage and move each finished one across.
+     */
+    private void startMigrator() {
+        if (migrator != null) return;
+        migrating = true;
+        migrator = new Thread(() -> {
+            while (migrating) {
+                try {
+                    JSONArray arr = new JSONArray(NativeBridge.nativeTakeClosed());
+                    for (int i = 0; i < arr.length(); i++) {
+                        moveToTree(arr.getString(i));
+                    }
+                    if (arr.length() > 0) pruneTree();
+                } catch (Throwable t) {
+                    Log.w(TAG, "migrate tick failed", t);
+                }
+                try {
+                    Thread.sleep(1200);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+        }, "pavise-migrate");
+        migrator.start();
+    }
+
+    private void moveToTree(String path) {
+        Storage.Loc l = Storage.current(this);
+        if (!l.saf) return;
+
+        File src = new File(path);
+        if (!src.isFile()) return;
+
+        try {
+            Uri tree = Uri.parse(l.tree);
+            Uri parent = DocumentsContract.buildDocumentUriUsingTree(
+                    tree, DocumentsContract.getTreeDocumentId(tree));
+            ContentResolver cr = getContentResolver();
+
+            Uri doc = null;
+            try {
+                doc = DocumentsContract.createDocument(cr, parent, "video/mp4", src.getName());
+            } catch (Throwable first) {
+                // A same-named document (e.g. two cameras opened in the same second)
+                // makes createDocument throw; retry once with a unique suffix.
+                String alt = src.getName().replace(".mp4",
+                        "_" + (System.currentTimeMillis() % 100000) + ".mp4");
+                doc = DocumentsContract.createDocument(cr, parent, "video/mp4", alt);
+            }
+            if (doc == null) {
+                Log.w(TAG, "createDocument returned null for " + src.getName());
+                return;
+            }
+
+            try (InputStream in = new FileInputStream(src);
+                 OutputStream out = cr.openOutputStream(doc)) {
+                if (out == null) throw new IllegalStateException("no output stream");
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            if (src.delete()) {
+                Log.i(TAG, "moved " + src.getName() + " to SAF folder");
+            }
+        } catch (Throwable t) {
+            // Keep the staged file: never lose a recording to a failed copy.
+            Log.w(TAG, "could not move " + path, t);
+        }
+    }
+
+    /** Mirror the retention window inside the SAF folder. */
+    private void pruneTree() {
+        Storage.Loc l = Storage.current(this);
+        if (!l.saf) return;
+        try {
+            Uri tree = Uri.parse(l.tree);
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(
+                    tree, DocumentsContract.getTreeDocumentId(tree));
+            ContentResolver cr = getContentResolver();
+            List<String[]> rows = new ArrayList<>();
+            android.database.Cursor c = cr.query(children, new String[]{
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED}, null, null, null);
+            if (c == null) return;
+            while (c.moveToNext()) {
+                String name = c.getString(1);
+                // Locked clips are the ones that matter: never prune them, or the
+                // impact lock would be undone the moment the window rolls over.
+                if (name != null && name.contains("_lock")) continue;
+                if (name != null && name.endsWith(".part")) continue;
+                rows.add(new String[]{c.getString(0), c.getString(2)});
+            }
+            c.close();
+
+            rows.sort((a, b) -> {
+                long x = a[1] == null ? 0 : Long.parseLong(a[1]);
+                long y = b[1] == null ? 0 : Long.parseLong(b[1]);
+                return Long.compare(x, y);
+            });
+
+            int keep = (retention * 60) / Math.max(5, segment) + 1;
+            while (rows.size() > keep) {
+                String[] oldest = rows.remove(0);
+                DocumentsContract.deleteDocument(cr,
+                        DocumentsContract.buildDocumentUriUsingTree(tree, oldest[0]));
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "prune failed", t);
+        }
+    }
+
+    // ------------------------------------------------------- thermal guard
+
+    /**
+     * Two 1080p encoders is the heaviest sustained load a phone takes. When the
+     * platform reports SEVERE the encoder is about to be throttled, which shows up
+     * as a recording that stops by itself with a truncated batch — so stop first and
+     * finalise the clip while the file is still writable.
+     */
+    private void startThermalWatch() {
+        if (watchingThermals) return;
+        watchingThermals = true;
+        thermals = new Thread(() -> {
+            while (watchingThermals && isRunning) {
+                int st = Thermal.status(this);
+                String note = Thermal.advice(st);
+                thermalNote = note;
+                if (Thermal.tooHot(st)) {
+                    Log.w(TAG, "thermal status " + Thermal.label(st) + " — stopping recording");
+                    break;
+                }
+                try {
+                    Thread.sleep(15_000);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+            if (watchingThermals && isRunning && Thermal.tooHot(Thermal.status(this))) {
+                stopRecording();
+            }
+        }, "pavise-thermal");
+        thermals.start();
+    }
+
+    private void stopThermalWatch() {
+        watchingThermals = false;
+        if (thermals != null) {
+            thermals.interrupt();
+            thermals = null;
+        }
+    }
+
+    // ------------------------------------------------------------- teardown
+
+    private void stopRecording() {
+        migrating = false;
+        stopThermalWatch();
+        if (impact != null) {
+            impact.stop();
+            impact = null;
+        }
+        if (migrator != null) {
+            migrator.interrupt();
+            migrator = null;
+        }
+        try {
+            NativeBridge.nativeStop();
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeStop failed", t);
+        }
+        isRunning = false;
+        releaseWakeLock();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(Service.STOP_FOREGROUND_REMOVE);
+        } else {
+            stopForeground(true);
+        }
+        stopSelf();
+    }
+
+    private void acquireWakeLock() {
+        if (wakeLock != null) return;
+        try {
+            android.os.PowerManager pm =
+                    (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            wakeLock = pm.newWakeLock(
+                    android.os.PowerManager.PARTIAL_WAKE_LOCK, "pavise:recording");
+            wakeLock.setReferenceCounted(false);
+            wakeLock.acquire();
+        } catch (Throwable t) {
+            Log.w(TAG, "wake lock unavailable", t);
+            wakeLock = null;
+        }
+    }
+
+    private void releaseWakeLock() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Throwable ignored) {
+        }
+        wakeLock = null;
+    }
+
+    @Override
+    public void onDestroy() {
+        if (isRunning) {
+            try {
+                NativeBridge.nativeStop();
+            } catch (Throwable ignored) {
+            }
+            isRunning = false;
+        }
+        migrating = false;
+        releaseWakeLock();
+        super.onDestroy();
+    }
+}

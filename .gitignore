@@ -1,0 +1,19 @@
+# build output
+/build/
+/dist/
+*.apk
+*.idsig
+
+# rust
+/core/target/
+
+# signing material — never commit a private key
+release.keystore
+*.keystore
+*.jks
+
+# tooling noise
+__pycache__/
+*.pyc
+.idea/
+.DS_Store

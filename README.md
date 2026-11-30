@@ -1,0 +1,164 @@
+# Pavise
+
+**A background dashcam for Android whose camera, encoder and retention engine are
+written in Rust.** No Gradle, no CameraX, no Kotlin: a Rust `cdylib` talks to the
+Platform's Camera2 NDK, MediaCodec and MediaMuxer directly, and a small Java shell
+owns only the Activity, the foreground service and the permission flow.
+
+*A pavise is the shield a crossbowman planted in front of himself. That is what this
+app is for: a record of what happened, kept where the loop cannot overwrite it.*
+
+```
+com.pavise.dashcam · v0.9.0 · minSdk 26 · targetSdk 34 · arm64-v8a · GPL-3.0
+```
+
+![Icon sheet](branding/icon-sheet.png)
+
+## What it does
+
+| Feature | How |
+|---|---|
+| **Records in the background** | A `foregroundServiceType="camera"` service plus a partial wake lock. Swiping the app out of recents does not stop it (`stopWithTask="false"`, `START_STICKY`). |
+| **Loop buffer** | Fixed-length MP4 batches (5 s – 15 min) written continuously; the ring keeps the last *N* minutes (1 – 1440, your choice) and deletes oldest-first. |
+| **Both cameras at once** | `back` / `front` / `both`. In `both` mode the two cameras run as independent pipelines on separate threads, each with its own encoder and muxer, producing two full-resolution files — `…_back.mp4` and `…_front.mp4`. Not a picture-in-picture overlay: neither angle is downscaled, neither covers the other, and a corrupt file only costs one of the two. |
+| **Normal or wide lens** | The rear camera is chosen by metadata, not by name: `normal` = the sensor with the largest pixel array (the main sensor), `wide` = the smallest focal length (the ultra-wide). Works on Samsung, Pixel and other multi-sensor phones without per-device tables. |
+| **Audio** | AAudio `CAMCORDER` input preset (no AGC, no denoise — it should hear what you heard) encoded to AAC-LC and muxed as a second track. One mic per device: in `both` mode the rear file carries the sound. |
+| **Impact lock** | Accelerometer watchdog at three sensitivities. A jolt locks the clip being written **and the three before it** — the footage that led up to the event is the footage you need — and locked clips are invisible to the ring buffer and to auto-delete. |
+| **Manual lock** | One button, same mechanism, for the times the phone saw something the accelerometer did not. |
+| **Crash-safe files** | Segments are written as `…mp4.part` and renamed to `.mp4` only once the muxer has written its `moov` atom. A process kill leaves an obviously incomplete `.part` file instead of a truncated MP4 that looks valid, and stale `.part` files are swept on the next start. |
+| **Low-storage guard** | Below 220 MB free the ring is evicted aggressively; below 40 MB recording stops with an explanation instead of writing a file no player can open. |
+| **Thermal guard** | Reads `PowerManager.getCurrentThermalStatus()` every 15 s. At SEVERE it stops recording while the clip is still writable — two 1080p encoders is the heaviest sustained load a phone takes. |
+| **PIN lock** | Salted SHA-256 PIN, constant-time compare, 60 s grace window. Recording continues while the app is locked; the camera preview does not open behind the prompt. |
+| **Save anywhere** | App storage (internal or SD card, no permission) or any folder via the Storage Access Framework picker, with the retention window mirrored into that folder. A failed copy keeps the staged file — a recording is never lost to a storage error. |
+| **Watch, share, export** | In-app playback and share through a restricted `ContentProvider` (no androidx needed), and a lossless merge of all batches into one movie via `AMediaExtractor` + `AMediaMuxer` — no re-encode. |
+| **Resume after reboot** | Optional. If Android refuses the background camera start, the app posts a notification instead of failing silently. |
+
+## Install
+
+Grab `Pavise-<version>-arm64-v8a.apk` from [Releases](../../releases) and:
+
+```bash
+adb install -r Pavise-0.9.0-arm64-v8a.apk
+```
+
+Android will ask for camera, microphone and notification permission on first launch.
+Then, once, in Settings: **Allow background recording** (battery-optimisation
+exemption). A wake lock keeps the CPU awake but does not defeat Doze, so without that
+exemption a Samsung or Pixel can still kill the loop overnight.
+
+## Build
+
+No Gradle. Requires Rust with the `aarch64-linux-android` target, Android SDK
+build-tools, platform 34 and NDK 27 (`sdkmanager --install "ndk;27.0.12077973"`).
+
+```bash
+rustup target add aarch64-linux-android
+./build.sh                    # -> dist/Pavise-0.9.0-arm64-v8a.apk
+ABI=x86_64 SIGN=0 ./build.sh  # emulator/CI ABI, unsigned
+```
+
+`build.sh` runs `cargo` → `aapt2` → `javac` → `d8` → `zipalign` → `apksigner`, using
+whatever SDK the environment points at (`ANDROID_SDK_ROOT` / `ANDROID_NDK_HOME`).
+Signing uses `release.keystore`; if it is missing a throwaway key is generated so the
+build still completes, which is what CI does.
+
+## Verify
+
+Everything below runs without a phone except the last item.
+
+```bash
+cd core && cargo test --release     # 8 host tests: timestamps, ring eviction, locking, .part sweep
+python3 check_symbols.py            # every UND symbol resolves against NEEDED libs
+python3 scripts/check_jni.py        # every Java native has a JNI export
+```
+
+`check_symbols.py` catches the failure mode that a compile cannot: Rust links shared
+libraries lazily, so an `.so` that calls `ACameraManager_*` without linking
+`libcamera2ndk` builds cleanly and dies at `System.loadLibrary` on the device.
+
+CI runs three jobs: the host tests + signed APK (`build.yml`), and a **runtime smoke
+test** on an Android emulator with a virtual camera scene (`emulator.yml`) that
+installs the app, records for ~25 s and fails unless finalised MP4s land in the
+output directory.
+
+### Verification status
+
+| Check | State |
+|---|---|
+| Rust compiles for arm64-v8a and x86_64 | verified |
+| Undefined symbols resolve (147/147) | verified |
+| JNI exports match the Java natives (11/11) | verified |
+| Host unit tests | verified (8/8) |
+| Signed APK, v2 + v3, zip-aligned | verified |
+| Camera2 → MediaCodec → MediaMuxer on an emulator | CI job, see badge |
+| Two cameras at once on a phone that supports concurrency | **not verified on hardware** |
+| Background survival overnight (Doze, OEM killers) | **not verified on hardware** |
+
+Pavise has not yet recorded a frame on a physical phone. The camera pipeline is the
+one thing a build host cannot prove; until it runs on a device this stays 0.x.
+
+## Versioning
+
+SemVer, and 0.x is deliberate:
+
+- **0.x** — the app is feature-complete and the file-safety behaviour is in place, but
+  the camera path has not been confirmed on hardware. Pre-1.0 means "use it, expect
+  rough edges, tell me what breaks".
+- **1.0.0** ships when a physical device has recorded both cameras for a full loop, an
+  impact lock has survived the ring buffer, and background recording has survived a
+  night with the screen off.
+
+`versionCode` increases by 1 per release and never goes backwards — Android refuses to
+install an update signed with the same or lower code.
+
+## Architecture
+
+```
+app/src/main/java/com/pavise/dashcam/     Java shell
+  MainActivity.java      preview, one button, lock-now, status
+  SettingsActivity.java  every setting, storage picker, file browser, export
+  DashcamService.java    foreground service, wake lock, SAF migration, thermal guard
+  AppLock.java           PIN gate (SHA-256, constant-time)
+  Storage.java           app volume vs SAF folder
+  RecordingProvider.java content:// access for play/share
+  ImpactMonitor.java     accelerometer watchdog
+  Thermal.java           platform thermal status
+  BootReceiver.java      optional resume after reboot
+  IconSwitcher.java      three launcher icons, switchable at runtime
+  NativeBridge.java      11 JNI entry points
+
+core/src/                                Rust cdylib -> libpavise.so
+  lib.rs        JNI surface, engine lifecycle, status JSON
+  cams.rs       camera enumeration, focal/pixel metadata, lens choice
+  rec.rs        per-camera thread: Camera2 -> MediaCodec -> segmenting muxer
+  export.rs     AMediaExtractor + AMediaMuxer concatenation
+  util.rs       timestamps, ring sweep, locking, free space (host-tested)
+```
+
+### Capture graph
+
+```
+ACameraDevice
+  -> ACaptureSessionOutput(encoderSurface)   declares the stream to the session
+  -> ACameraOutputTarget(encoderSurface)     names the buffer the request writes to
+  -> ACaptureRequest_addTarget(target)
+  -> AMediaCodec (H.264)  ->  AMediaMuxer (one per batch)
+```
+
+The NDK splits the Java API's `addTarget()` into two objects. Creating only
+`ACaptureSessionOutput` and skipping `ACameraOutputTarget` makes
+`setRepeatingRequest` fail with "no targets" — which is exactly what v1.0 of this
+codebase did, and what the error strings now name explicitly.
+
+## Licence
+
+GPL-3.0-or-later. The code is original — a different language and a different pipeline
+from [Alibi](https://github.com/Myzel394/Alibi) (Kotlin/CameraX) and
+[FadCam](https://github.com/anonfaded/FadCam) (Java/GL compositing) — but both are GPL-3
+projects whose behaviour and hard-won edge cases shaped this one, and staying under the
+same licence keeps any future code sharing legal.
+
+Prior art worth reading if you are building something similar: Alibi for the
+save-the-last-30-minutes model, FadCam for dual-camera concurrency and the
+`getConcurrentCameraIds()` caveat, and the Android NDK camera samples for the
+session/output/target split.

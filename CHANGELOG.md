@@ -1,0 +1,66 @@
+# Changelog
+
+All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
+release and never decreases.
+
+## 0.9.0 — first public release
+
+Feature-complete pre-1.0. The camera path has not yet been confirmed on a physical
+device, so this stays 0.x (see "Versioning" in the README).
+
+### Added — file safety
+
+- **Impact lock window.** A detected jolt now locks the clip being written *and the
+  three finished clips before it*, by renaming them to `*_lock.mp4`. Previously only the
+  segment open at the moment of impact was kept, which threw away the footage leading up
+  to the event. Locked clips are skipped by ring eviction, by age-based auto-delete and
+  by the Storage Access Framework prune pass — that last one used to delete locked clips
+  in a user-picked folder, silently undoing the lock.
+- **Manual clip lock.** A "Lock the current clip" button on the recording screen.
+- **Crash-safe segments.** Batches are written as `…mp4.part` and renamed only after the
+  muxer writes its `moov` atom, so a killed process leaves an obviously incomplete file
+  rather than a truncated MP4 that looks playable. Stale `.part` files are swept on the
+  next start.
+- **Low-storage guard.** Below 220 MB the ring is evicted aggressively; below 40 MB
+  recording stops with an on-screen explanation instead of writing into a full disk.
+  Surfaced as a warning in the status card and as `low_space` in the engine status.
+- **Thermal guard.** Polls `PowerManager.getCurrentThermalStatus()` every 15 s and stops
+  recording at SEVERE, whilst the file is still writable. Shown in Settings and in the
+  recording status line.
+
+### Added — access control and autonomy
+
+- **PIN lock.** Salted SHA-256, constant-time comparison, 60 s grace window. The camera
+  preview does not open behind the PIN prompt, and recording continues while locked.
+- **Resume after reboot.** Opt-in. Falls back to a notification when Android blocks a
+  background camera foreground-service start.
+
+### Fixed
+
+- **Double microphone in `both` mode.** Each camera thread opened its own AAudio input
+  stream, so the second one either failed (surfacing a bogus "microphone unavailable"
+  error) or recorded the same sound twice. The rear pipeline now owns the mic.
+- **SAF retention window was wrong for any batch length other than 60 s.** The keep
+  count ignored the configured segment length.
+- **`pruneTree` deleted locked clips** in the SAF folder regardless of the lock.
+
+### Changed
+
+- Versioning reset to a public 0.x series (`versionCode` 8 → 9, so it still upgrades
+  over earlier local builds). Everything up to and including the last private build
+  (1.7.0) was never published.
+- Build script is portable: no absolute `/home/ubuntu` paths, `ABI=` selects
+  arm64-v8a / x86_64 / armeabi-v7a, `VERSION=` overrides the manifest version, and
+  `SIGN=0` skips signing for CI.
+- `check_symbols.py` finds the NDK from the environment and takes a triple, so it works
+  for x86_64 as well as arm64.
+- Added `scripts/check_jni.py`: every `native` declaration in `NativeBridge.java` must
+  have a matching exported JNI symbol.
+- Launcher art: the outline variants previously drew six radial ticks inside two rings,
+  which reads as a gear at launcher size. They now draw an inscribed hexagon with a
+  filled pupil — an aperture. The transparent variant switched to dark strokes, because
+  white line art on a transparent background disappears over a light wallpaper. Names:
+  Classic / Outline / Outline tile.
+- CI: `build.yml` (host tests, signed APK, symbol and JNI checks) and `emulator.yml`
+  (records on an Android emulator with a virtual camera scene and asserts that finalised
+  MP4s exist).
