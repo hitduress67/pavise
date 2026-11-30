@@ -645,12 +645,8 @@ impl PreviewCtl {
         })
     }
 
-    /// `None` detaches (the Activity's SurfaceView is going away).
-    pub fn set(&self, win: Option<usize>) {
-        let _ = self.swap(win);
-    }
-
     /// Replace the handle, returning the previous one so the caller can release it.
+    /// `None` detaches (the Activity's SurfaceView is going away).
     pub fn swap(&self, win: Option<usize>) -> Option<usize> {
         let mut old = None;
         if let Ok(mut g) = self.win.lock() {

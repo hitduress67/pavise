@@ -3,7 +3,6 @@ use ndk_sys::*;
 
 pub const FACING_FRONT: i32 = 0;
 pub const FACING_BACK: i32 = 1;
-pub const FACING_EXTERNAL: i32 = 2;
 
 // Camera2 metadata tags, values taken from NdkCameraMetadataTags.h in NDK 27.
 const TAG_AE_FPS_RANGES: u32 = 0x0001_0014; // ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
