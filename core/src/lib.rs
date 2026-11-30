@@ -8,6 +8,9 @@
 mod util;
 
 #[cfg(target_os = "android")]
+mod log;
+
+#[cfg(target_os = "android")]
 mod cams;
 #[cfg(target_os = "android")]
 mod export;

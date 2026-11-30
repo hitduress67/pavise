@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use ndk_sys::*;
 
 use crate::cams;
+use crate::log;
 use crate::util::{free_bytes, lock, now_secs, stamp, sweep, sweep_parts};
 
 const COLOR_FORMAT_SURFACE: i32 = 0x7F00_0789; // AMEDIACODEC__COLOR_FormatSurface
@@ -285,6 +286,13 @@ impl Seg {
 
         stats.segments.fetch_add(1, Ordering::Relaxed);
         stats.note_closed(&path);
+        let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        log::info(&format!(
+            "closed {} ({} kB{})",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+            bytes / 1024,
+            if path.to_string_lossy().contains("_lock") { ", locked" } else { "" }
+        ));
         if let Ok(mut g) = stats.last_file.lock() {
             *g = path
                 .file_name()
@@ -480,6 +488,18 @@ impl Recorder {
         stats.active.store(targets.len() as u64, Ordering::Release);
         stats.running.store(true, Ordering::Release);
 
+        log::info(&format!(
+            "engine start: mode={} lens={} seg={}s retention={}min out={}",
+            cfg.mode,
+            cfg.lens,
+            cfg.segment_seconds,
+            cfg.retention_minutes,
+            dir.display()
+        ));
+        for (id, tag) in &targets {
+            log::info(&format!("{} camera: id={}", tag, id));
+        }
+
         let mut handles = Vec::new();
         for (id, tag) in targets {
             let stop = stop.clone();
@@ -546,6 +566,7 @@ fn ensure_space(dir: &Path, keep: usize, tag: &str, max_age_days: u32, stats: &S
             "storage full ({} MB free) — recording stopped to protect the clips already saved",
             free / (1024 * 1024)
         ));
+        log::warn(&format!("storage full: {} MB free, stopping", free / (1024 * 1024)));
         return false;
     }
     true
@@ -817,6 +838,7 @@ unsafe fn run_camera(
         || dev.is_null()
     {
         ACameraManager_delete(mgr);
+        log::warn(&format!("{} camera {}: openCamera failed (in use or denied)", tag, cam_id));
         return Err("openCamera failed (in use or denied)".into());
     }
 
@@ -905,6 +927,12 @@ unsafe fn run_camera(
             "{} camera: {}x{} not supported, recording at {}x{}",
             tag, cfg.width, cfg.height, used.0, used.1
         ));
+        log::warn(&format!(
+            "{} camera: fell back to {}x{}",
+            tag, used.0, used.1
+        ));
+    } else {
+        log::info(&format!("{} camera: encoding at {}x{}", tag, used.0, used.1));
     }
 
     // --- microphone ----------------------------------------------------

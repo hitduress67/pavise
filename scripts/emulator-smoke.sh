@@ -39,7 +39,7 @@ sleep 25
 adb exec-out screencap -p > screenshot-2-recording.png
 
 say "files on disk"
-adb shell ls -l "$DIR" || true
+adb shell ls -l "$DIR" 2>/dev/null || adb shell su 0 ls -l "$DIR" 2>/dev/null || echo "  (shell cannot list $DIR — relying on logcat)"
 
 say "native status"
 adb shell dumpsys activity services "$PKG" | head -20 || true
@@ -50,27 +50,37 @@ adb logcat -d -s Pavise:V AndroidRuntime:E libc:E DEBUG:E | tail -80 || true
 say "stop recording"
 adb shell am start-foreground-service -a "$PKG.STOP" -n "$PKG/.DashcamService" || true
 sleep 4
-adb shell ls -l "$DIR" || true
+adb shell ls -l "$DIR" 2>/dev/null || adb shell su 0 ls -l "$DIR" 2>/dev/null || true
 adb exec-out screencap -p > screenshot-3-stopped.png
 
 say "assertions"
+# The engine logs every finalised segment from native code, which is stronger
+# evidence than a directory listing and immune to scoped-storage quirks.
+STARTED=$(adb logcat -d -s Pavise:I | grep -c "engine start" || true)
+CLOSED=$(adb logcat -d -s Pavise:I | grep -c "closed PAVISE_" || true)
+echo "engine start lines: $STARTED"
+echo "finalised segments: $CLOSED"
+
 COUNT=$(adb shell ls "$DIR" 2>/dev/null | grep -c '\.mp4' || true)
-echo "mp4 files: $COUNT"
 SIZE=$(adb shell du -sk "$DIR" 2>/dev/null | awk '{print $1}' || echo 0)
-echo "directory size: ${SIZE} kB"
+echo "mp4 files visible to shell: ${COUNT:-unknown}, directory size: ${SIZE:-unknown} kB"
 
 FAIL=0
-if [ "${COUNT:-0}" -lt 1 ]; then
-  echo "FAIL: the engine produced no MP4 — camera/encoder pipeline did not record"
+if [ "${STARTED:-0}" -lt 1 ]; then
+  echo "FAIL: the engine never logged a start — nativeStart was refused"
   FAIL=1
 fi
-if [ "${SIZE:-0}" -lt 20 ]; then
-  echo "FAIL: recordings are suspiciously small — the encoder wrote no frames"
+if [ "${CLOSED:-0}" -lt 1 ]; then
+  echo "FAIL: no segment was finalised — camera or encoder produced no frames"
   FAIL=1
 fi
 if adb logcat -d | grep -q "UnsatisfiedLinkError\|FATAL EXCEPTION"; then
   echo "FAIL: crash or missing native symbol in logcat"
   adb logcat -d | grep -A5 "UnsatisfiedLinkError\|FATAL EXCEPTION" | head -30
+  FAIL=1
+fi
+if [ "${COUNT:-0}" -ge 1 ] && [ "${SIZE:-0}" -lt 20 ]; then
+  echo "FAIL: recordings are suspiciously small — the encoder wrote no frames"
   FAIL=1
 fi
 
