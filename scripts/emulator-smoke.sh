@@ -32,13 +32,36 @@ adb shell am start -W -n "$PKG/.MainActivity"
 sleep 6
 adb exec-out screencap -p > screenshot-1-launch.png
 
-say "start recording (service, as the UI button does)"
-adb shell am start-foreground-service -a "$PKG.START" -n "$PKG/.DashcamService" \
-  --ei retention 2 --es mode back --es lens normal --ez audio false --ei segment 5
-sleep 25
+# The service is exported="false" on purpose, so adb cannot start it — and driving the
+# real button is the better test: it covers the UI, the permission check and the
+# preview-shutdown-before-record sequence that a direct service call skips.
+tap_text() {
+  label="$1"
+  i=0
+  while [ "$i" -lt 6 ]; do
+    i=$((i + 1))
+    adb shell uiautomator dump /sdcard/window_dump.xml > /dev/null 2>&1 || true
+    adb shell cat /sdcard/window_dump.xml > /tmp/window_dump.xml 2>/dev/null || true
+    coords=$(python3 scripts/find_node.py /tmp/window_dump.xml "$label" 2>/dev/null || true)
+    if [ -n "$coords" ]; then
+      echo "  tapping \"$label\" at $coords"
+      adb shell input tap $coords
+      return 0
+    fi
+    sleep 2
+  done
+  echo "  could not find \"$label\" on screen"
+  adb exec-out screencap -p > "screenshot-missing-$(echo "$label" | tr ' ' '-').png" || true
+  return 1
+}
+
+say "press Start recording"
+tap_text "Start recording" || true
+sleep 20
 adb exec-out screencap -p > screenshot-2-recording.png
 
-say "files on disk"
+say "let the loop close a batch (default batch length is 60 s)"
+sleep 60
 adb shell ls -l "$DIR" 2>/dev/null || adb shell su 0 ls -l "$DIR" 2>/dev/null || echo "  (shell cannot list $DIR — relying on logcat)"
 
 say "native status"
@@ -47,9 +70,9 @@ adb shell dumpsys activity services "$PKG" | head -20 || true
 say "logcat (Pavise)"
 adb logcat -d -s Pavise:V AndroidRuntime:E libc:E DEBUG:E | tail -80 || true
 
-say "stop recording"
-adb shell am start-foreground-service -a "$PKG.STOP" -n "$PKG/.DashcamService" || true
-sleep 4
+say "press Stop recording"
+tap_text "Stop recording" || true
+sleep 5
 adb shell ls -l "$DIR" 2>/dev/null || adb shell su 0 ls -l "$DIR" 2>/dev/null || true
 adb exec-out screencap -p > screenshot-3-stopped.png
 
