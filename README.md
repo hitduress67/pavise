@@ -12,6 +12,8 @@ app is for: a record of what happened, kept where the loop cannot overwrite it.*
 com.pavise.dashcam · v0.9.0 · minSdk 26 · targetSdk 34 · arm64-v8a · GPL-3.0
 ```
 
+[<img src="branding/badge_obtainium.png" alt="Get it on Obtainium" height="48">](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.pavise.dashcam%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fhitduress67%2Fpavise%22%2C%22author%22%3A%22hitduress67%22%2C%22name%22%3A%22Pavise%22%7D)
+
 ![Icon sheet](branding/icon-sheet.png)
 
 ## What it does
@@ -36,16 +38,40 @@ com.pavise.dashcam · v0.9.0 · minSdk 26 · targetSdk 34 · arm64-v8a · GPL-3.
 
 ## Install
 
-Grab `Pavise-<version>-arm64-v8a.apk` from [Releases](../../releases) and:
+**With [Obtainium](https://github.com/ImranR98/Obtainium) — and with updates.** Tap the
+badge above (or add the app manually: Obtainium → *Add App* → paste
+`https://github.com/hitduress67/pavise`). Obtainium reads this repo's releases, compares
+the APK's `versionCode` with what is installed and installs new releases in place, so you
+get every fix without watching the releases page.
+
+That works because the signing key never changes: every release is signed with the same
+certificate (SHA-256 `4e51d9be…4416ca`, checked automatically by
+`.github/workflows/release.yml` before publishing). A release signed with a different key
+would be rejected by Android as an update — the workflow fails rather than ship it.
+
+**Manual:**
 
 ```bash
-adb install -r Pavise-0.9.0-arm64-v8a.apk
+adb install -r Pavise-0.9.0-arm64-v8a.apk     # from Releases
 ```
 
 Android will ask for camera, microphone and notification permission on first launch.
 Then, once, in Settings: **Allow background recording** (battery-optimisation
 exemption). A wake lock keeps the CPU awake but does not defeat Doze, so without that
 exemption a Samsung or Pixel can still kill the loop overnight.
+
+## Release process
+
+```bash
+./scripts/bump-version.sh patch    # versionName 0.9.0 -> 0.9.1, versionCode +1
+git commit -am "Release 0.9.1" && git tag -a v0.9.1 -m "Pavise 0.9.1"
+git push origin main --follow-tags
+```
+
+The tag triggers `release.yml`, which builds for arm64, signs with the project key from
+repository secrets, refuses to publish if the certificate is not the expected one, and
+attaches the APK to the release. `versionCode` must strictly increase for Obtainium to
+see an update.
 
 ## Build
 

@@ -3,6 +3,21 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.9.1 — Obtainium updates
+
+- **Install and update through Obtainium.** README carries an Obtainium badge that opens
+  the app's Add screen with Pavise pre-filled, and the repo/release layout is what
+  Obtainium expects: one APK asset per release, `versionCode` strictly increasing.
+- **`.github/workflows/release.yml`** builds and signs releases on tag push. It restores
+  the project keystore from repository secrets and **refuses to publish if the APK's
+  certificate is not the expected SHA-256**. A release signed with a different key would
+  be rejected by Android as an update (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`), so failing
+  the build is the only safe behaviour.
+- **`scripts/bump-version.sh`** keeps `versionName`, `versionCode`, the Cargo version and
+  the Settings fallback in step, so an update is never missed for want of a bump.
+- Badge art is self-hosted in `branding/` rather than hotlinked, which Obtainium's wiki
+  asks for.
+
 ## 0.9.0 — first public release
 
 Feature-complete pre-1.0. The camera path has not yet been confirmed on a physical

@@ -1,0 +1,101 @@
+name: release
+
+# Publishes a signed APK to the GitHub release for the pushed tag. Obtainium polls the
+# releases API, compares the APK's versionCode with what is installed, and installs the
+# new APK in place — which only works if every release is signed with the SAME key.
+# That key lives in the repo secrets here, so a release built by CI is byte-for-byte
+# updatable over one built by hand.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and attach an APK to"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Build and publish the signed APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Android SDK + NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          if ls -d "$SDK"/ndk/* >/dev/null 2>&1; then
+            echo "NDK already on the runner: $(ls "$SDK/ndk" | tr '\n' ' ')"
+          else
+            SDKM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)
+            yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+            "$SDKM" --install "ndk;27.0.12077973" > /dev/null
+          fi
+          ls -d "$SDK"/platforms/android-* "$SDK"/build-tools/* > /dev/null
+
+      - name: Restore the release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64:-}" ]; then
+            echo "::error::KEYSTORE_B64 secret is missing — a release signed with a different key cannot update an existing install"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 -d > release.keystore
+          chmod 600 release.keystore
+
+      - name: Build, sign, verify
+        env:
+          KS_PASS: ${{ secrets.KS_PASS }}
+          KS_ALIAS: ${{ secrets.KS_ALIAS }}
+        run: |
+          set -euo pipefail
+          ./build.sh
+          APK=$(ls dist/Pavise-*-arm64-v8a.apk | head -1)
+          echo "APK=$APK" >> "$GITHUB_ENV"
+
+          BT=$(ls -d "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs "$APK" | grep -E "SHA-256 digest|DN:" | tee /tmp/cert.txt
+
+          # Every release must share one certificate, or Obtainium's update install fails
+          # with INSTALL_FAILED_UPDATE_INCOMPATIBLE on the user's phone. Fail here instead.
+          WANT="4e51d9bec90065bc27c952318795f58f67f438ddd2b0f15bc7993845924416ca"
+          GOT=$("$BT/apksigner" verify --print-certs "$APK" \
+                | sed -n 's/.*SHA-256 digest: //p' | head -1)
+          echo "expected: $WANT"
+          echo "got:      $GOT"
+          if [ "$GOT" != "$WANT" ]; then
+            echo "::error::Release APK is signed with the wrong key — updates would be rejected on installed devices"
+            exit 1
+          fi
+
+          "$BT/aapt2" dump badging "$APK" | grep -E "^package" | tee /tmp/badging.txt
+          python3 check_symbols.py
+          python3 scripts/check_jni.py
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --title "Pavise ${TAG#v}" \
+              --generate-notes
+          fi
+          gh release view "$TAG" --json assets --jq '.assets[].name'
