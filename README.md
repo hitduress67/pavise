@@ -130,6 +130,50 @@ a phone sensor, concurrency is not exercised, and no hardware encoder or thermal
 behaviour is involved. It stays 0.x until a physical device has recorded both cameras
 through a full loop.
 
+## Battery
+
+A dashcam records for hours, so the engine is built to leave the CPU alone:
+
+- **The recorder sleeps in the encoder.** `AMediaCodec_dequeueOutputBuffer` blocks for up to
+  30 ms waiting for a frame instead of being polled with a zero timeout in a 5 ms loop:
+  one design wakes the thread ~30 times a second, the other ~200. Two cameras meant ~400
+  wakeups/s around the clock.
+- **Audio rides the video clock.** The mic is drained once per encoded frame rather than on
+  the tight loop, with a 4096-frame (93 ms) buffer so that cadence cannot overrun it.
+  Timestamps come from the sample counter, so A/V sync is unaffected.
+- **Idle preview polls every 50 ms**, not every 10, and stops entirely when the Activity is
+  not visible — no camera, no GL, no work with the screen off.
+- **The UI stops polling when paused.** The 1 Hz status loop is removed in `onPause`.
+- **The wake lock is held only while recording** and released on stop, so an idle install
+  costs nothing.
+- **Power and quality setting.** Efficient (720p / 24 fps / 6 Mbit/s), Balanced
+  (1080p / 30 / 16 Mbit/s, default) and Maximum (1080p / 30 / 24 Mbit/s). The encoder is the
+  dominant consumer, and it scales with pixels per second — this is the lever that actually
+  moves the battery number, and Settings says so when both cameras are on (which roughly
+  doubles the draw).
+
+Measured with `scripts/power-probe.sh` — a 60 s recording on an Android 11 emulator, sampling
+`/proc/<pid>/stat` and the per-thread context switches:
+
+| Build | CPU (% of one core) | Context switches/s |
+|---|---|---|
+| 0.9.2 — 5 ms poll, non-blocking dequeue | 25.5 % | 2600 |
+| 0.9.3 — blocking dequeue, audio on the frame clock | 25.0 % | 1732 |
+| 0.9.3 built with the Efficient profile as default | 26.9 % | 1743 |
+
+What that does and does not show:
+
+- **Wakeups fell by a third** (2600 → 1732 per second). That is the signal that matters on a
+  phone: fewer wakeups means the CPU can sit in a deeper idle state between frames.
+- **CPU did not move**, and the third row is not an error: this emulator encodes H.264 in
+  software *and* pins the encoder at 720p whatever size is requested, so the profile makes no
+  measurable difference there and the software encoder swamps everything else. The profile's
+  benefit is by construction (fewer pixels and frames per second is less encoder work), not
+  measured here.
+- Depth of CPU idle and real milliamp draw need a physical phone. Until someone measures it
+  with a battery monitor, treat the battery section as "designed for, wakeups verified,
+  drain unmeasured".
+
 ## Versioning
 
 SemVer, and 0.x is deliberate:

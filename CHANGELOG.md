@@ -3,6 +3,35 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.9.3 — leave the CPU alone
+
+Measured with the new `scripts/power-probe.sh` + `power.yml` workflow (60 s of recording on an
+Android 11 emulator, sampling `/proc/<pid>/stat` and per-thread context switches):
+
+| | CPU (% of one core) | Context switches/s |
+|---|---|---|
+| 0.9.2 | 25.5 % | 2600 |
+| 0.9.3 | 25.0 % | 1732 |
+
+- **The recorder no longer spins.** The capture loop polled the looper every 5 ms and dequeued
+  encoder output with a zero timeout, waking each camera thread ~200 times a second to find
+  nothing — ~400 wakeups/s with both cameras. The dequeue now blocks up to 30 ms, which is
+  where the thread sleeps; wakeups dropped by a third. CPU did not move on the emulator
+  because its software H.264 encoder dominates there, so the win is expected on a phone's idle
+  states rather than in this column.
+- **Audio rides the video clock.** The mic is drained once per encoded frame instead of on the
+  tight loop, into a 4096-frame (93 ms) buffer so that cadence cannot overrun it. Timestamps
+  still come from the sample counter, so A/V sync is unchanged.
+- **Idle preview polls every 50 ms** (was 10 ms) and, as before, only while the Activity is
+  visible.
+- **New Power and quality setting: Efficient / Balanced / Maximum** (720p24 @ 6 Mbit/s,
+  1080p30 @ 16 Mbit/s, 1080p30 @ 24 Mbit/s). The encoder is the dominant consumer and it
+  scales with pixels per second. Settings now says plainly that both cameras roughly double
+  the draw. Honest caveat: the emulator pins the encoder at 720p regardless of the request, so
+  this lever could not be measured here.
+- Preview viewfinder renders at 720p instead of 1080p — smaller buffers, less GPU work while
+  the app is merely being looked at.
+
 ## 0.9.2 — opening the app no longer kills the app
 
 - **Fixed: `IconSwitcher.heal()` restarted the process on every launch.** It treated
