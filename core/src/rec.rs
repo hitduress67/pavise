@@ -664,8 +664,9 @@ unsafe fn pump_video(
                     *seg = Seg::open(*vfmt, afmt, dir, tag, stats.protect_gen.load(Ordering::Acquire));
                     match seg.as_ref() {
                         Some(s) => log::info(&format!(
-                            "segment open: {}",
-                            s.path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                            "segment open: {} (tracks: video{})",
+                            s.path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                            if afmt.is_null() { "" } else { "+audio" }
                         )),
                         None => {
                             if !open_failed_logged {

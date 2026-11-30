@@ -99,6 +99,11 @@ CLOSED=$(cat pavise-recording.txt pavise-stopped.txt 2>/dev/null \
   | grep -c "closed PAVISE_" || true)
 echo "recording engines started: $STARTED"
 echo "finalised segments: $CLOSED"
+# A segment that only ever says "video" means the AAC track was lost — the audio refactor
+# (draining the mic once per encoded frame) is exactly the kind of change that could do it.
+TRACKS=$(grep -ho "tracks: video[+a-z]*" pavise-recording.txt pavise-stopped.txt 2>/dev/null \
+  | sort | uniq -c | tr '\n' ' ')
+echo "segment tracks:      ${TRACKS:-none logged}"
 
 COUNT=$(adb shell ls "$DIR" 2>/dev/null | grep -c '\.mp4' || true)
 SIZE=$(adb shell du -sk "$DIR" 2>/dev/null | awk '{print $1}' || echo 0)
