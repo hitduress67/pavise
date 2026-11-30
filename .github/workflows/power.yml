@@ -1,0 +1,69 @@
+name: power
+
+# Measures the recorder's CPU cost and wakeup rate on a running emulator, so a change that
+# claims to be gentler on the battery has to show it. Dispatch it against a branch or tag
+# to compare implementations.
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "Name for this measurement (goes in the artifact)"
+        required: false
+        default: "run"
+
+jobs:
+  probe:
+    name: Measure CPU and wakeups while recording
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (x86_64 for the emulator)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Android SDK + NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          if ls -d "$SDK"/ndk/* >/dev/null 2>&1; then
+            echo "NDK already on the runner: $(ls "$SDK/ndk" | tr '\n' ' ')"
+          else
+            SDKM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)
+            yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+            "$SDKM" --install "ndk;27.0.12077973" > /dev/null
+          fi
+          ls -d "$SDK"/platforms/android-* "$SDK"/build-tools/* > /dev/null
+
+      - name: Build the emulator ABI
+        run: ABI=x86_64 ./build.sh
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Measure
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          force-avd-creation: false
+          disable-animations: true
+          emulator-options: >-
+            -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+            -camera-back emulated -camera-front emulated
+          script: bash scripts/power-probe.sh "${{ inputs.label || 'run' }}"
+
+      - name: Upload the measurement
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: power-${{ inputs.label || 'run' }}
+          path: power-*.txt
+          if-no-files-found: warn
