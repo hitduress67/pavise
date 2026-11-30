@@ -1109,6 +1109,27 @@ unsafe fn run_camera(
         stats.set_error(format!("{} camera: microphone unavailable", tag));
     }
 
+    // Prime the AAC encoder before the first segment opens. MediaMuxer fixes its track
+    // list at start(), so a segment opened before the audio format is known stays
+    // video-only for its whole length — which is exactly what happened when the mic was
+    // pumped on the same tight loop as the video: the ordering hid the race.
+    if let Some(m) = mic.as_mut() {
+        let mut scratch: Option<Seg> = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        while m.fmt.is_null() && std::time::Instant::now() < deadline {
+            m.drain(&mut scratch);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if m.fmt.is_null() {
+            log::warn(&format!(
+                "{} camera: audio encoder reported no format, first segment will be video-only",
+                tag
+            ));
+        } else {
+            log::info(&format!("{} camera: audio format ready, segments will carry sound", tag));
+        }
+    }
+
     {
         // Anything left as `.mp4.part` by a previous kill is unplayable; drop it.
         sweep_parts(dir, 6 * 3600);

@@ -3,6 +3,19 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.9.4 — sound in every segment
+
+- **Fixed: segments could be written video-only.** `MediaMuxer` fixes its track list at
+  `start()`, and the audio track is only added when the AAC encoder reports its output
+  format. Reordering the capture loop in 0.9.3 (mic drained once per encoded frame instead of
+  on the same 5 ms loop) turned a race that was normally won into one that was normally lost:
+  the first video frame opened the segment before the audio format existed, so that segment —
+  and every one after it, since the track list is per-muxer — had no sound.
+- The engine now **primes the AAC encoder before the first segment opens** (up to 800 ms,
+  discarding the packets it encodes meanwhile) and logs `audio format ready` or an explicit
+  warning. Segments log their track count (`tracks: video+audio`) and the emulator smoke test
+  reports it, so a silent regression cannot pass unnoticed again.
+
 ## 0.9.3 — leave the CPU alone
 
 Measured with the new `scripts/power-probe.sh` + `power.yml` workflow (60 s of recording on an
