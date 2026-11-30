@@ -37,21 +37,39 @@ adb exec-out screencap -p > screenshot-1-launch.png
 # preview-shutdown-before-record sequence that a direct service call skips.
 tap_text() {
   label="$1"
+  fx="${2:-0.5}"   # fallback: fraction of width
+  fy="${3:-0.627}" # fallback: fraction of height (where the big button sits)
   i=0
-  while [ "$i" -lt 6 ]; do
+  while [ "$i" -lt 5 ]; do
     i=$((i + 1))
-    adb shell uiautomator dump /sdcard/window_dump.xml > /dev/null 2>&1 || true
-    adb shell cat /sdcard/window_dump.xml > /tmp/window_dump.xml 2>/dev/null || true
-    coords=$(python3 scripts/find_node.py /tmp/window_dump.xml "$label" 2>/dev/null || true)
-    if [ -n "$coords" ]; then
-      echo "  tapping \"$label\" at $coords"
-      adb shell input tap $coords
-      return 0
-    fi
+    adb shell uiautomator dump /sdcard/window_dump.xml 2>&1 | tail -1
+    adb pull /sdcard/window_dump.xml /tmp/window_dump.xml 2>&1 | tail -1
+    coords=$(python3 scripts/find_node.py /tmp/window_dump.xml "$label" 2>&1 || true)
+    case "$coords" in
+      [0-9]*" "[0-9]*)
+        echo "  tapping \"$label\" at $coords"
+        adb shell input tap $coords
+        return 0
+        ;;
+    esac
+    echo "  ui tree: ${coords:-empty}"
     sleep 2
   done
-  echo "  could not find \"$label\" on screen"
-  adb exec-out screencap -p > "screenshot-missing-$(echo "$label" | tr ' ' '-').png" || true
+
+  # The accessibility tree is not always available on an emulator image. The primary
+  # button is the only large control at this height, so a proportional tap is a safe
+  # fallback — and logcat below proves whether it landed on the right thing.
+  size=$(adb shell wm size | tr -d '\r' | awk -F'[: x]+' 'END{print $(NF-1)"x"$NF}')
+  W=${size%x*}
+  H=${size#*x}
+  if [ -n "$W" ] && [ -n "$H" ] && [ "$W" -gt 0 ] 2>/dev/null; then
+    X=$(awk "BEGIN{printf \"%d\", $W*$fx}")
+    Y=$(awk "BEGIN{printf \"%d\", $H*$fy}")
+    echo "  no accessibility node for \"$label\" — tapping ${fx}x${fy} of ${W}x${H} = ($X,$Y)"
+    adb shell input tap "$X" "$Y"
+    return 0
+  fi
+  echo "  could not tap \"$label\""
   return 1
 }
 
@@ -79,9 +97,9 @@ adb exec-out screencap -p > screenshot-3-stopped.png
 say "assertions"
 # The engine logs every finalised segment from native code, which is stronger
 # evidence than a directory listing and immune to scoped-storage quirks.
-STARTED=$(adb logcat -d -s Pavise:I | grep -c "engine start" || true)
+STARTED=$(adb logcat -d -s Pavise:I | grep -c "engine start.*preview=false" || true)
 CLOSED=$(adb logcat -d -s Pavise:I | grep -c "closed PAVISE_" || true)
-echo "engine start lines: $STARTED"
+echo "recording engines started: $STARTED"
 echo "finalised segments: $CLOSED"
 
 COUNT=$(adb shell ls "$DIR" 2>/dev/null | grep -c '\.mp4' || true)
@@ -90,7 +108,7 @@ echo "mp4 files visible to shell: ${COUNT:-unknown}, directory size: ${SIZE:-unk
 
 FAIL=0
 if [ "${STARTED:-0}" -lt 1 ]; then
-  echo "FAIL: the engine never logged a start — nativeStart was refused"
+  echo "FAIL: no recording engine started — the tap did not reach Start recording"
   FAIL=1
 fi
 if [ "${CLOSED:-0}" -lt 1 ]; then

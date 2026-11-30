@@ -491,11 +491,12 @@ impl Recorder {
         stats.running.store(true, Ordering::Release);
 
         log::info(&format!(
-            "engine start: mode={} lens={} seg={}s retention={}min out={}",
+            "engine start: mode={} lens={} seg={}s retention={}min preview={} out={}",
             cfg.mode,
             cfg.lens,
             cfg.segment_seconds,
             cfg.retention_minutes,
+            cfg.preview_only,
             dir.display()
         ));
         for (id, tag) in &targets {
