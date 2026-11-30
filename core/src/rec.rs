@@ -35,9 +35,18 @@ const RECENT_CAP: usize = 8;
 // --- Camera2 state callbacks -------------------------------------------
 // Some OEM firmwares dereference these, so they must be real functions
 // rather than null pointers in a zeroed struct.
-unsafe extern "C" fn on_device_disconnected(_ctx: *mut c_void, _dev: *mut ACameraDevice) {}
-unsafe extern "C" fn on_device_error(_ctx: *mut c_void, _dev: *mut ACameraDevice, _e: c_int) {}
-unsafe extern "C" fn on_session_state(_ctx: *mut c_void, _s: *mut ACameraCaptureSession) {}
+unsafe extern "C" fn on_device_disconnected(_ctx: *mut c_void, _dev: *mut ACameraDevice) {
+    log::warn("camera device disconnected");
+}
+unsafe extern "C" fn on_device_error(_ctx: *mut c_void, _dev: *mut ACameraDevice, e: c_int) {
+    // 1 = CAMERA_ERROR_CAMERA_IN_USE, 2 = MAX_CAMERAS_IN_USE, 4 = CAMERA_DISABLED,
+    // 3 = CAMERA_ERROR_* — a silent error callback is why "no frames" is so hard to
+    // diagnose otherwise.
+    log::warn(&format!("camera device error code {}", e));
+}
+unsafe extern "C" fn on_session_state(_ctx: *mut c_void, _s: *mut ACameraCaptureSession) {
+    log::info("capture session state change");
+}
 
 fn device_state_callbacks() -> ACameraDevice_StateCallbacks {
     ACameraDevice_StateCallbacks {
@@ -586,6 +595,9 @@ unsafe fn pump_video(
     stats: &Stats,
 ) -> bool {
     let seg_us = cfg.segment_seconds as i64 * 1_000_000;
+    let mut saw_frame = false;
+    let mut saw_format = false;
+    let mut open_failed_logged = false;
     loop {
         let mut info: AMediaCodecBufferInfo = std::mem::zeroed();
         let idx = AMediaCodec_dequeueOutputBuffer(codec, &mut info, 0);
@@ -594,10 +606,29 @@ unsafe fn pump_video(
             let idx = idx as usize;
             let is_csd = (info.flags as i32) & (AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG as i32) != 0;
             if !is_csd && info.size > 0 && !vfmt.is_null() {
+                if !saw_frame {
+                    saw_frame = true;
+                    log::info(&format!(
+                        "first encoded frame: {} bytes pts={}us",
+                        info.size, info.presentationTimeUs
+                    ));
+                }
                 if seg.is_none() {
                     // A segment needs both track formats up front; the video format
                     // arrives first, so audio is safe to attach once `afmt` is known.
                     *seg = Seg::open(*vfmt, afmt, dir, tag, stats.protect_gen.load(Ordering::Acquire));
+                    match seg.as_ref() {
+                        Some(s) => log::info(&format!(
+                            "segment open: {}",
+                            s.path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                        )),
+                        None => {
+                            if !open_failed_logged {
+                                open_failed_logged = true;
+                                log::warn("segment open failed: muxer could not start");
+                            }
+                        }
+                    }
                 }
                 if let Some(s) = seg.as_mut() {
                     let mut out_size: usize = 0;
@@ -622,7 +653,16 @@ unsafe fn pump_video(
             AMediaCodec_releaseOutputBuffer(codec, idx, false);
         } else if idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED as isize {
             *vfmt = AMediaCodec_getOutputFormat(codec);
+            if !saw_format {
+                saw_format = true;
+                log::info("encoder output format ready");
+            }
+        } else if idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED as isize
+            || idx == -1 // AMEDIACODEC_INFO_TRY_AGAIN_LATER
+        {
+            break;
         } else {
+            log::warn(&format!("encoder dequeue returned {}", idx));
             break;
         }
     }
@@ -949,8 +989,23 @@ unsafe fn run_camera(
 
         let mut vfmt: *mut AMediaFormat = std::ptr::null_mut();
         let mut seg: Option<Seg> = None;
+        let recording_started = std::time::Instant::now();
+        let mut stall_logged = false;
         while !stop.load(Ordering::Acquire) {
             ALooper_pollOnce(5, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+
+            // A camera that never delivers a frame is indistinguishable from a slow
+            // one in the status JSON; say so out loud once.
+            if !stall_logged
+                && recording_started.elapsed().as_secs() >= 15
+                && stats.segments.load(Ordering::Relaxed) == 0
+            {
+                stall_logged = true;
+                log::warn(&format!(
+                    "{} camera: no segment after 15s — frames are not reaching the encoder",
+                    tag
+                ));
+            }
 
             // The preview surface appears/disappears with the Activity. Leaving a
             // dead window in the session would tear recording down, so rebuild.
