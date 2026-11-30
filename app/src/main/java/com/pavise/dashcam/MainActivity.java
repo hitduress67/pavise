@@ -241,11 +241,20 @@ public class MainActivity extends Activity {
 
     private void stopPreviewEngine() {
         if (!previewOn) return;
-        try {
-            NativeBridge.nativeStopPreview();
-        } catch (Throwable ignored) {
-        }
         previewOn = false;
+        // Joining the engine's threads can take as long as closing the camera does. On the
+        // UI thread that is an input-dispatch timeout waiting to happen, so hand it off.
+        final Thread t = new Thread(() -> {
+            try {
+                NativeBridge.nativeStopPreview();
+            } catch (Throwable ignored) {
+            }
+        }, "pavise-preview-stop");
+        t.start();
+        try {
+            t.join(1500); // give it a moment when called from the Start path
+        } catch (InterruptedException ignored) {
+        }
     }
 
     private void applyPreviewVisibility() {

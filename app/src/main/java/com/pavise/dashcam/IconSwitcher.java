@@ -137,15 +137,28 @@ public final class IconSwitcher {
         }
     }
 
-    /** Re-assert the stored choice at launch, repairing a half-applied switch. */
+    /**
+     * Re-assert the stored choice at launch, repairing a half-applied switch.
+     *
+     * This must be a no-op in the normal case. Touching a component's enabled state makes
+     * ActivityManager restart the package's process ("refused to die, but we need to
+     * launch"), which kills a recording that is already running — the exact opposite of
+     * what a dashcam should do when its UI is opened. So only act when the stored variant
+     * is genuinely wrong: enabled state DISABLED, or a non-default variant that is still
+     * only DEFAULT (meaning the alias switch was never applied).
+     */
     public static void heal(Context c) {
         try {
             int idx = current(c);
             PackageManager pm = c.getPackageManager();
-            if (pm.getComponentEnabledSetting(cn(c, idx))
-                    != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
-                apply(c, idx);
+            int state = pm.getComponentEnabledSetting(cn(c, idx));
+            if (state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                return; // already as the user asked
             }
+            if (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && idx == DEFAULT) {
+                return; // manifest default is enabled, nothing to repair
+            }
+            apply(c, idx);
         } catch (Throwable ignored) {
         }
     }

@@ -3,6 +3,24 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.9.2 — opening the app no longer kills the app
+
+- **Fixed: `IconSwitcher.heal()` restarted the process on every launch.** It treated
+  `COMPONENT_ENABLED_STATE_DEFAULT` as "the icon is wrong", so each start called
+  `setComponentEnabledSetting()` — which makes ActivityManager kill and relaunch the
+  package ("refused to die, but we need to launch", then `SIGKILL`). On a dashcam that is
+  the worst possible bug: opening the UI to check on a recording terminated it, and any
+  in-flight batch was lost. It now only touches component state when the stored variant is
+  genuinely wrong (DISABLED, or a non-default variant still at DEFAULT).
+- **Fixed: stopping the preview engine blocked the UI thread.** `nativeStopPreview()` joins
+  the capture threads, and it was called directly from the tap handler and from `onPause`;
+  a slow camera close there is an input-dispatch timeout. It now runs on a worker thread
+  (with a bounded join on the Start path, where the camera has to be free before the
+  service opens it).
+- Both were found by the emulator smoke test, which is why the harness saves the full
+  logcat and the resumed activity: the failure looked like "the tap missed the button"
+  until the process-death record was read.
+
 ## 0.9.1 — Obtainium updates
 
 - **Install and update through Obtainium.** README carries an Obtainium badge that opens

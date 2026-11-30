@@ -299,7 +299,7 @@ public class SettingsActivity extends Activity {
         try {
             return NativeBridge.nativeVersion();
         } catch (Throwable t) {
-            return "0.9.1";
+            return "0.9.2";
         }
     }
 
