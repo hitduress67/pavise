@@ -42,6 +42,10 @@ public class MainActivity extends Activity {
     private boolean previewOn;
     private boolean resumed;
     private boolean locked;
+    /** Set between pressing Start and the service reporting running — no preview may
+     *  open the camera in that window, or the HAL disconnects the loser. */
+    private boolean startRequested;
+    private long startRequestedAt;
     private long lastPreviewAttempt;
     private String previewError = "";
 
@@ -211,7 +215,9 @@ public class MainActivity extends Activity {
      * be two black rectangles until the user hits Start.
      */
     private void startPreviewEngine() {
-        if (previewOn || DashcamService.isRunning || !resumed || !hasCamera()) return;
+        if (previewOn || startRequested || DashcamService.isRunning || !resumed || !hasCamera()) {
+            return;
+        }
         long now = System.currentTimeMillis();
         if (now - lastPreviewAttempt < 4000) return;   // don't hammer the camera
         lastPreviewAttempt = now;
@@ -284,6 +290,7 @@ public class MainActivity extends Activity {
         Intent svc = new Intent(this, DashcamService.class);
         if (DashcamService.isRunning) {
             svc.setAction(DashcamService.ACTION_STOP);
+            startRequested = false;
             startForegroundService(svc);
         } else {
             svc.setAction(DashcamService.ACTION_START);
@@ -294,6 +301,8 @@ public class MainActivity extends Activity {
             svc.putExtra("segment", prefs.getInt("segment", 60));
             svc.putExtra("max_age_days", prefs.getInt("max_age_days", 0));
             primaryBtn.setText("Starting…");
+            startRequested = true;
+            startRequestedAt = System.currentTimeMillis();
             // Release the cameras from the preview engine first, or the recorder
             // opens them and gets "in use".
             stopPreviewEngine();
@@ -348,6 +357,13 @@ public class MainActivity extends Activity {
                 return;
             }
             boolean rec = DashcamService.isRunning;
+            if (rec) {
+                startRequested = false;
+            } else if (startRequested
+                    && System.currentTimeMillis() - startRequestedAt > 20_000) {
+                // The service never came up; let the preview come back.
+                startRequested = false;
+            }
             if (rec != lastRunning) render();
 
             // Recording owns the cameras; idle means the preview engine should own them.

@@ -35,13 +35,20 @@ const RECENT_CAP: usize = 8;
 // --- Camera2 state callbacks -------------------------------------------
 // Some OEM firmwares dereference these, so they must be real functions
 // rather than null pointers in a zeroed struct.
+
+/// Set when the camera is taken away (another client opened it, or the system
+/// revoked it). The capture loop reads this and stops with a real error instead of
+/// polling a dead device and recording nothing.
+static CAMERA_LOST: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "C" fn on_device_disconnected(_ctx: *mut c_void, _dev: *mut ACameraDevice) {
+    CAMERA_LOST.store(true, Ordering::Release);
     log::warn("camera device disconnected");
 }
 unsafe extern "C" fn on_device_error(_ctx: *mut c_void, _dev: *mut ACameraDevice, e: c_int) {
-    // 1 = CAMERA_ERROR_CAMERA_IN_USE, 2 = MAX_CAMERAS_IN_USE, 4 = CAMERA_DISABLED,
-    // 3 = CAMERA_ERROR_* — a silent error callback is why "no frames" is so hard to
-    // diagnose otherwise.
+    // 1 = CAMERA_ERROR_CAMERA_IN_USE, 2 = MAX_CAMERAS_IN_USE, 4 = CAMERA_DISABLED —
+    // a silent error callback is why "no frames" is so hard to diagnose otherwise.
+    CAMERA_LOST.store(true, Ordering::Release);
     log::warn(&format!("camera device error code {}", e));
 }
 unsafe extern "C" fn on_session_state(_ctx: *mut c_void, _s: *mut ACameraCaptureSession) {
@@ -499,6 +506,7 @@ impl Recorder {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
+        CAMERA_LOST.store(false, Ordering::Release);
         stats.active.store(targets.len() as u64, Ordering::Release);
         stats.running.store(true, Ordering::Release);
 
@@ -1055,6 +1063,15 @@ unsafe fn run_camera(
                     "{} camera: no segment after 15s — frames are not reaching the encoder",
                     tag
                 ));
+            }
+
+            if CAMERA_LOST.load(Ordering::Acquire) {
+                stats.set_error(format!(
+                    "{} camera was taken over by another app or the system — recording stopped",
+                    tag
+                ));
+                log::warn(&format!("{} camera: device lost, stopping", tag));
+                break;
             }
 
             // The preview surface appears/disappears with the Activity. Leaving a

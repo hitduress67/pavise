@@ -96,6 +96,15 @@ public class DashcamService extends Service {
 
         startedAt = System.currentTimeMillis();
         thermalNote = "";
+        // Whoever held the camera for the live preview has to let go first. Two
+        // clients on one camera makes the HAL disconnect one of them, and the loser
+        // records silence — which is exactly the bug this call exists to prevent.
+        // nativeStopPreview() joins its threads, so the device is closed on return.
+        try {
+            NativeBridge.nativeStopPreview();
+        } catch (Throwable ignored) {
+        }
+
         startRecording(retention, mode, lens, audio, segment, maxAge, dir);
         if (Storage.current(this).saf) startMigrator();
         startThermalWatch();
