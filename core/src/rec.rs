@@ -636,6 +636,7 @@ unsafe fn pump_video(
     tag: &str,
     stats: &Stats,
     wait_us: i64,
+    allow_open: bool,
 ) -> bool {
     let seg_us = cfg.segment_seconds as i64 * 1_000_000;
     let mut saw_frame = false;
@@ -658,7 +659,7 @@ unsafe fn pump_video(
                         info.size, info.presentationTimeUs
                     ));
                 }
-                if seg.is_none() {
+                if seg.is_none() && allow_open {
                     // A segment needs both track formats up front; the video format
                     // arrives first, so audio is safe to attach once `afmt` is known.
                     *seg = Seg::open(*vfmt, afmt, dir, tag, stats.protect_gen.load(Ordering::Acquire));
@@ -1043,6 +1044,7 @@ unsafe fn run_camera(
                 tag,
                 stats,
                 ENCODE_PROBE_WAIT_US,
+                false,
             );
         }
         let got_frames = stats.frames.load(Ordering::Relaxed) > before;
@@ -1177,7 +1179,7 @@ unsafe fn run_camera(
             let afmt = mic.as_ref().map(|m| m.fmt).unwrap_or(std::ptr::null_mut());
             // ensure_space() sets the error; stop cleanly instead of writing into a
             // full disk, which would truncate the segment being written.
-            if !pump_video(codec, &mut vfmt, afmt, &mut seg, cfg, dir, tag, stats, ENCODE_WAIT_US) {
+            if !pump_video(codec, &mut vfmt, afmt, &mut seg, cfg, dir, tag, stats, ENCODE_WAIT_US, true) {
                 break;
             }
         }
@@ -1186,7 +1188,7 @@ unsafe fn run_camera(
             m.close();
         }
         AMediaCodec_stop(codec);
-        pump_video(codec, &mut vfmt, std::ptr::null_mut(), &mut seg, cfg, dir, tag, stats, 0);
+        pump_video(codec, &mut vfmt, std::ptr::null_mut(), &mut seg, cfg, dir, tag, stats, 0, false);
         if let Some(s) = seg.take() {
             s.close(stats);
         }
