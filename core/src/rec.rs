@@ -136,12 +136,36 @@ impl Stats {
         let recent: Vec<String> = self.recent.lock().map(|g| g.clone()).unwrap_or_default();
         let mut newly = 0u64;
         for p in recent.iter().rev().take(IMPACT_LOCK_WINDOW) {
-            if lock(Path::new(p)).is_some() {
+            let old = Path::new(p);
+            if let Some(locked) = lock(old) {
                 newly += 1;
+                // A locked clip is usually already queued for SAF migration; the
+                // queue would then point at a filename that no longer exists and
+                // the clip would never reach the user's folder.
+                self.rename_tracked(old, &locked);
             }
         }
         if newly > 0 {
             self.locked.fetch_add(newly, Ordering::Relaxed);
+        }
+    }
+
+    fn rename_tracked(&self, old: &Path, new: &Path) {
+        let o = old.to_string_lossy().into_owned();
+        let n = new.to_string_lossy().into_owned();
+        if let Ok(mut q) = self.closed.lock() {
+            for e in q.iter_mut() {
+                if *e == o {
+                    *e = n.clone();
+                }
+            }
+        }
+        if let Ok(mut r) = self.recent.lock() {
+            for e in r.iter_mut() {
+                if *e == o {
+                    *e = n.clone();
+                }
+            }
         }
     }
 
@@ -825,36 +849,63 @@ unsafe fn run_camera(
     }
 
     // --- video encoder -------------------------------------------------
-    let mime = CString::new("video/avc").unwrap();
-    let fmt = AMediaFormat_new();
-    AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime.as_ptr());
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, cfg.width);
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, cfg.height);
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_BIT_RATE, cfg.bitrate);
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, cfg.fps);
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 1);
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FORMAT_SURFACE);
+    // Try the requested size, then 720p. Emulator images and some sensors with an
+    // unusual native size refuse a 1080p surface-input encoder, and in `both` mode a
+    // second full-res encoder is a real resource ask; degrading one stream is much
+    // better than losing the recording.
+    let mut sizes = vec![(cfg.width, cfg.height)];
+    if cfg.width > 1280 || cfg.height > 720 {
+        sizes.push((1280, 720));
+    }
 
-    let codec = AMediaCodec_createEncoderByType(mime.as_ptr());
-    if codec.is_null() {
-        AMediaFormat_delete(fmt);
-        ACameraDevice_close(dev);
-        ACameraManager_delete(mgr);
-        return Err("no H.264 encoder".into());
+    let mut chosen: Option<(*mut AMediaCodec, *mut ANativeWindow, Session, (i32, i32))> = None;
+    let mut last_err = "encoder setup failed".to_string();
+    for (w, h) in sizes {
+        let (codec, surface) = match open_encoder(cfg, w, h) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = format!("{} at {}x{}", e, w, h);
+                continue;
+            }
+        };
+        let sess = match Session::build(dev, surface, preview.current()) {
+            Some(s) => s,
+            None => {
+                ANativeWindow_release(surface);
+                AMediaCodec_stop(codec);
+                AMediaCodec_delete(codec);
+                last_err = format!("capture session setup failed at {}x{}", w, h);
+                continue;
+            }
+        };
+        let mut sess = sess;
+        let rep = sess.start_repeating();
+        if rep != 0 {
+            sess.close();
+            ANativeWindow_release(surface);
+            AMediaCodec_stop(codec);
+            AMediaCodec_delete(codec);
+            last_err = format!("setRepeatingRequest rejected at {}x{} (status {})", w, h, rep);
+            continue;
+        }
+        chosen = Some((codec, surface, sess, (w, h)));
+        break;
     }
-    let mut surface: *mut ANativeWindow = std::ptr::null_mut();
-    let bad = AMediaCodec_configure(codec, fmt, std::ptr::null_mut(), std::ptr::null_mut(),
-                                    AMEDIACODEC_CONFIGURE_FLAG_ENCODE as u32).0 != 0
-        || AMediaCodec_createInputSurface(codec, &mut surface).0 != 0
-        || surface.is_null();
-    AMediaFormat_delete(fmt);
-    if bad {
-        AMediaCodec_delete(codec);
-        ACameraDevice_close(dev);
-        ACameraManager_delete(mgr);
-        return Err("encoder configure failed".into());
+
+    let (codec, surface, mut sess, used) = match chosen {
+        Some(v) => v,
+        None => {
+            ACameraDevice_close(dev);
+            ACameraManager_delete(mgr);
+            return Err(last_err);
+        }
+    };
+    if used != (cfg.width, cfg.height) {
+        stats.set_error(format!(
+            "{} camera: {}x{} not supported, recording at {}x{}",
+            tag, cfg.width, cfg.height, used.0, used.1
+        ));
     }
-    AMediaCodec_start(codec);
 
     // --- microphone ----------------------------------------------------
     // Only one pipeline owns the mic: a phone has one input stream, and a second
@@ -865,32 +916,7 @@ unsafe fn run_camera(
         stats.set_error(format!("{} camera: microphone unavailable", tag));
     }
 
-    // --- session -------------------------------------------------------
-    let mut sess = match Session::build(dev, surface, preview.current()) {
-        Some(s) => s,
-        None => {
-            if let Some(m) = mic.as_mut() {
-                m.close();
-            }
-            ANativeWindow_release(surface);
-            AMediaCodec_stop(codec);
-            AMediaCodec_delete(codec);
-            ACameraDevice_close(dev);
-            ACameraManager_delete(mgr);
-            return Err("capture session setup failed".into());
-        }
-    };
-
-    let rep = sess.start_repeating();
-    let mut started = rep == 0;
-    if !started {
-        stats.set_error(format!(
-            "{} camera: setRepeatingRequest rejected (status {})",
-            tag, rep
-        ));
-    }
-
-    if started {
+    {
         // Anything left as `.mp4.part` by a previous kill is unplayable; drop it.
         sweep_parts(dir, 6 * 3600);
 
@@ -935,10 +961,52 @@ unsafe fn run_camera(
     AMediaCodec_delete(codec);
     ACameraDevice_close(dev);
     ACameraManager_delete(mgr);
+    Ok(())
+}
 
-    if started {
-        Ok(())
-    } else {
-        Err("setRepeatingRequest rejected".into())
+/// Configure a surface-input H.264 encoder and start it.
+unsafe fn open_encoder(
+    cfg: &Cfg,
+    w: i32,
+    h: i32,
+) -> Result<(*mut AMediaCodec, *mut ANativeWindow), String> {
+    let mime = CString::new("video/avc").map_err(|_| "bad mime".to_string())?;
+    let fmt = AMediaFormat_new();
+    AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime.as_ptr());
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, w);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, h);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_BIT_RATE, cfg.bitrate);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, cfg.fps);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 1);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FORMAT_SURFACE);
+
+    let codec = AMediaCodec_createEncoderByType(mime.as_ptr());
+    if codec.is_null() {
+        AMediaFormat_delete(fmt);
+        return Err("no H.264 encoder".into());
     }
+    let mut surface: *mut ANativeWindow = std::ptr::null_mut();
+    let bad = AMediaCodec_configure(
+        codec,
+        fmt,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        AMEDIACODEC_CONFIGURE_FLAG_ENCODE as u32,
+    )
+    .0 != 0
+        || AMediaCodec_createInputSurface(codec, &mut surface).0 != 0
+        || surface.is_null();
+    AMediaFormat_delete(fmt);
+    if bad {
+        AMediaCodec_delete(codec);
+        return Err("encoder configure failed".into());
+    }
+    if AMediaCodec_start(codec).0 != 0 {
+        if !surface.is_null() {
+            ANativeWindow_release(surface);
+        }
+        AMediaCodec_delete(codec);
+        return Err("encoder start failed".into());
+    }
+    Ok((codec, surface))
 }
