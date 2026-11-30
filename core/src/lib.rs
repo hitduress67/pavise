@@ -32,6 +32,8 @@ mod android_api {
 
     static STATS: OnceLock<Arc<rec::Stats>> = OnceLock::new();
     static ENGINE: Mutex<Option<rec::Recorder>> = Mutex::new(None);
+    /// Output directory of the running engine, so snapshot can find the ring buffer.
+    static ENGINE_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
     static PREVIEW_BACK: OnceLock<Arc<rec::PreviewCtl>> = OnceLock::new();
     static PREVIEW_FRONT: OnceLock<Arc<rec::PreviewCtl>> = OnceLock::new();
     static PREVIEW_ENGINE: Mutex<Option<rec::Recorder>> = Mutex::new(None);
@@ -218,12 +220,15 @@ mod android_api {
             }
             let rec = rec::Recorder::start(
                 cfg,
-                std::path::PathBuf::from(dir_s),
+                std::path::PathBuf::from(dir_s.clone()),
                 st.clone(),
                 preview_ctl(0),
                 preview_ctl(1),
             )?;
             *guard = Some(rec);
+            if let Ok(mut d) = ENGINE_DIR.lock() {
+                *d = Some(std::path::PathBuf::from(dir_s));
+            }
             Ok(())
         }));
 
@@ -301,6 +306,43 @@ mod android_api {
             .unwrap_or_default();
         let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
         to_jstring(&mut env, json)
+    }
+
+    /// Move the last `minutes` of loop footage into `Saved/`, out of reach of the ring
+    /// buffer. Returns how many files were preserved.
+    #[no_mangle]
+    pub extern "system" fn Java_com_pavise_dashcam_NativeBridge_nativeSnapshot(
+        _env: JNIEnv,
+        _cls: JClass,
+        minutes: jint,
+    ) -> jint {
+        catch_unwind(AssertUnwindSafe(|| -> i32 {
+            let dir = match ENGINE_DIR.lock().ok().and_then(|g| g.clone()) {
+                Some(d) => d,
+                None => return 0,
+            };
+            let mins = minutes.clamp(1, 1440) as u32;
+            let now = crate::util::now_secs();
+            let st = stats();
+            let mut moved = 0i32;
+            for tag in ["back", "front"] {
+                for new_path in crate::util::snapshot(&dir, mins, tag, now) {
+                    let name = new_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    // The file usually sits in the SAF migration queue under its old
+                    // path; move the queue entry too or the saved clip never reaches
+                    // the user's folder.
+                    st.rename_tracked(&dir.join(&name), &new_path);
+                    moved += 1;
+                }
+            }
+            crate::log::info(&format!("snapshot: {} clip(s) kept", moved));
+            moved
+        }))
+        .unwrap_or(0)
     }
 
     /// Merge batches into one MP4. Returns {"ok":bool,"bytes":n,"error":""}.

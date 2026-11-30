@@ -151,7 +151,9 @@ impl Stats {
         }
     }
 
-    fn rename_tracked(&self, old: &Path, new: &Path) {
+    /// Where a locked or snapshotted file used to live, so the SAF migration queue does
+    /// not end up pointing at a filename that no longer exists.
+    pub fn rename_tracked(&self, old: &Path, new: &Path) {
         let o = old.to_string_lossy().into_owned();
         let n = new.to_string_lossy().into_owned();
         if let Ok(mut q) = self.closed.lock() {

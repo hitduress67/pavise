@@ -41,6 +41,12 @@ public final class NativeBridge {
     /** Protect the segments currently being written (impact detected). */
     public static native void nativeProtectCurrent();
 
+    /**
+     * Move the last `minutes` of loop footage into a Saved/ folder inside the output
+     * directory, where the ring buffer cannot evict it. Returns the file count.
+     */
+    public static native int nativeSnapshot(int minutes);
+
     /** Open the cameras for a live view only — no encoder, no files. */
     public static native String nativeStartPreview(String cfgJson);
 

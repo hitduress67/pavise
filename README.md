@@ -25,6 +25,7 @@ com.pavise.dashcam · v0.9.0 · minSdk 26 · targetSdk 34 · arm64-v8a · GPL-3.
 | **Audio** | AAudio `CAMCORDER` input preset (no AGC, no denoise — it should hear what you heard) encoded to AAC-LC and muxed as a second track. One mic per device: in `both` mode the rear file carries the sound. |
 | **Impact lock** | Accelerometer watchdog at three sensitivities. A jolt locks the clip being written **and the three before it** — the footage that led up to the event is the footage you need — and locked clips are invisible to the ring buffer and to auto-delete. |
 | **Manual lock** | One button, same mechanism, for the times the phone saw something the accelerometer did not. |
+| **Keep the last N minutes** | One tap moves the last *N* minutes of the loop into a `Saved/` folder that neither the ring buffer nor auto-delete can reach, and the recording keeps rolling. The Alibi move: evidence in hand without stopping the dashcam. |
 | **Crash-safe files** | Segments are written as `…mp4.part` and renamed to `.mp4` only once the muxer has written its `moov` atom. A process kill leaves an obviously incomplete `.part` file instead of a truncated MP4 that looks valid, and stale `.part` files are swept on the next start. |
 | **Low-storage guard** | Below 220 MB free the ring is evicted aggressively; below 40 MB recording stops with an explanation instead of writing a file no player can open. |
 | **Thermal guard** | Reads `PowerManager.getCurrentThermalStatus()` every 15 s. At SEVERE it stops recording while the clip is still writable — two 1080p encoders is the heaviest sustained load a phone takes. |
@@ -67,7 +68,7 @@ build still completes, which is what CI does.
 Everything below runs without a phone except the last item.
 
 ```bash
-cd core && cargo test --release     # 8 host tests: timestamps, ring eviction, locking, .part sweep
+cd core && cargo test --release     # 10 host tests: timestamps, ring eviction, locking, .part sweep, snapshot
 python3 check_symbols.py            # every UND symbol resolves against NEEDED libs
 python3 scripts/check_jni.py        # every Java native has a JNI export
 ```

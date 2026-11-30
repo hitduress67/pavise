@@ -17,6 +17,12 @@ device, so this stays 0.x (see "Versioning" in the README).
   by the Storage Access Framework prune pass — that last one used to delete locked clips
   in a user-picked folder, silently undoing the lock.
 - **Manual clip lock.** A "Lock the current clip" button on the recording screen.
+- **Keep the last N minutes.** One tap moves the newest loop segments into a `Saved/`
+  subfolder of the output directory, where ring eviction and age-pruning never look, and
+  the recording keeps running. The segments are chosen from the timestamp in the
+  filename rather than `lastModified`, so the SAF copy and a filesystem that fudges
+  timestamps cannot put the wrong clips in the saved set. Added `nativeSnapshot`,
+  `util::file_secs` and `util::snapshot`, the last two host-tested.
 - **Crash-safe segments.** Batches are written as `…mp4.part` and renamed only after the
   muxer writes its `moov` atom, so a killed process leaves an obviously incomplete file
   rather than a truncated MP4 that looks playable. Stale `.part` files are swept on the

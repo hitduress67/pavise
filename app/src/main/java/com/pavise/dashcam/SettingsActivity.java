@@ -37,7 +37,7 @@ public class SettingsActivity extends Activity {
     private static final int REQ_TREE = 42;
 
     private SharedPreferences prefs;
-    private TextView retentionBtn, batchBtn, autoDeleteBtn, batteryBtn, pinBtn, thermalRow;
+    private TextView retentionBtn, batchBtn, autoDeleteBtn, batteryBtn, pinBtn, thermalRow, keepBtn;
     private TextView locName, locPath, locPath2, locFree, filesCount, filesNewest;
 
     @Override
@@ -175,6 +175,16 @@ public class SettingsActivity extends Activity {
         TextView export = Ui.button(this, "Export merged movie", Ui.TEXT);
         export.setOnClickListener(v -> exportMerged());
         addTop(files, export, 10);
+
+        keepBtn = Ui.button(this, "", Ui.ACCENT);
+        keepBtn.setOnClickListener(v -> keepRecent());
+        addTop(files, keepBtn, 10);
+        TextView keepHint = Ui.text(this,
+                "Moves that footage out of the loop buffer into a Saved folder, where "
+                        + "neither the ring buffer nor auto-delete can touch it. The rest "
+                        + "of the recording keeps rolling as usual.", 10f, Ui.DIM);
+        keepHint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        files.addView(keepHint);
         root.addView(files);
 
         // ---------- background
@@ -402,6 +412,7 @@ public class SettingsActivity extends Activity {
         long size;
         File file;
         Uri uri;
+        boolean saved;
     }
 
     private List<Item> items() {
@@ -430,16 +441,26 @@ public class SettingsActivity extends Activity {
             }
             out.sort((a, b) -> b.name.compareTo(a.name));
         } else {
-            File[] fs = new File(l.path).listFiles();
-            if (fs != null) {
-                Arrays.sort(fs, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
-                for (File f : fs) {
-                    Item it = new Item();
-                    it.file = f;
-                    it.name = f.getName();
-                    it.size = f.length();
-                    out.add(it);
-                }
+            List<File> files = new ArrayList<>();
+            File root = new File(l.path);
+            File[] top = root.listFiles();
+            if (top != null) {
+                for (File f : top) if (f.isFile()) files.add(f);
+            }
+            // Kept clips live one level down, out of the ring buffer's reach.
+            File[] kept = new File(root, "Saved").listFiles();
+            if (kept != null) {
+                for (File f : kept) if (f.isFile()) files.add(f);
+            }
+            files.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+            for (File f : files) {
+                Item it = new Item();
+                it.file = f;
+                it.name = f.getName();
+                it.size = f.length();
+                it.saved = f.getParentFile() != null
+                        && "Saved".equals(f.getParentFile().getName());
+                out.add(it);
             }
         }
         return out;
@@ -458,7 +479,7 @@ public class SettingsActivity extends Activity {
         String[] rows = new String[list.size()];
         for (int i = 0; i < list.size(); i++) {
             Item it = list.get(i);
-            String mark = it.name.contains("_lock") ? "🔒 " : "";
+            String mark = it.saved ? "★ " : (it.name.contains("_lock") ? "🔒 " : "");
             rows[i] = mark + it.name + "\n" + Storage.human(it.size);
         }
         new AlertDialog.Builder(this)
@@ -523,6 +544,39 @@ public class SettingsActivity extends Activity {
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    /** Take the last N minutes out of the loop buffer and keep them permanently. */
+    private void keepRecent() {
+        if (!DashcamService.isRunning) {
+            Toast.makeText(this, "Start recording first — there is nothing in the buffer yet",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final int mins = prefs.getInt("retention", 15);
+        Toast.makeText(this, "Moving the last " + mins + " min out of the buffer…",
+                Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            int n;
+            try {
+                n = NativeBridge.nativeSnapshot(mins);
+            } catch (Throwable t) {
+                n = -1;
+            }
+            final int count = n;
+            runOnUiThread(() -> {
+                if (count > 0) {
+                    Toast.makeText(this, count + " clip" + (count == 1 ? "" : "s")
+                            + " kept — look for ★ in Browse files", Toast.LENGTH_LONG).show();
+                } else if (count == 0) {
+                    Toast.makeText(this, "Nothing in the last " + mins
+                            + " min yet — record a little longer", Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(this, "Could not keep the clips", Toast.LENGTH_SHORT).show();
+                }
+                render();
+            });
+        }, "pavise-keep").start();
     }
 
     private void exportMerged() {
@@ -595,6 +649,7 @@ public class SettingsActivity extends Activity {
         batteryBtn.setText(Battery.isExempt(this) ? "Battery: unrestricted ✓"
                 : "Allow background recording");
         pinBtn.setText(AppLock.isSet(this) ? "Change PIN" : "Set a PIN");
+        keepBtn.setText("Keep the last " + prefs.getInt("retention", 15) + " min");
 
         int t = Thermal.status(this);
         String tLine = "Device thermal status: " + Thermal.label(t);

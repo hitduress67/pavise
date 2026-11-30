@@ -152,6 +152,85 @@ pub fn sweep_parts(dir: &Path, older_than_secs: u64) -> Vec<PathBuf> {
     removed
 }
 
+/// Inverse of `stamp` for a `PAVISE_YYYYMMDD_HHMMSS...` filename: the UTC second the
+/// segment started, so a snapshot can decide what falls inside the last N minutes
+/// without depending on filesystem timestamps (which the SAF copy resets).
+pub fn file_secs(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("PAVISE_")?;
+    let b = rest.as_bytes();
+    if b.len() < 15 || b[8] != b'_' {
+        return None;
+    }
+    let num = |s: &str| -> Option<i64> { s.parse::<i64>().ok() };
+    let y = num(rest.get(0..4)?)?;
+    let mo = num(rest.get(4..6)?)?;
+    let d = num(rest.get(6..8)?)?;
+    let h = num(rest.get(9..11)?)?;
+    let mi = num(rest.get(11..13)?)?;
+    let s = num(rest.get(13..15)?)?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    // days_from_civil (Howard Hinnant)
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let mp = if mo > 2 { mo - 3 } else { mo + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + h as u64 * 3600 + mi as u64 * 60 + s as u64)
+}
+
+/// Move the loop segments that started within the last `minutes` out of the ring and
+/// into `dir/Saved/`, where eviction and age-pruning never look. This is the
+/// "keep what just happened" action: the recording stays in the buffer, and the part
+/// that matters is taken out of harm's way.
+///
+/// Files that are already locked are left alone (they are permanent already), as are
+/// other cameras' segments and anything mid-write (`.part`).
+pub fn snapshot(dir: &Path, minutes: u32, tag: &str, now: u64) -> Vec<PathBuf> {
+    let cutoff = now.saturating_sub(minutes as u64 * 60);
+    let suffix = format!("_{}.mp4", tag);
+    let saved_dir = dir.join("Saved");
+    let mut moved = Vec::new();
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return moved,
+    };
+    for e in rd.filter_map(|e| e.ok()) {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = match p.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+        if !name.starts_with("PAVISE_") || !name.ends_with(&suffix) {
+            continue;
+        }
+        let started = match file_secs(&name) {
+            Some(s) => s,
+            None => continue,
+        };
+        if started < cutoff {
+            continue;
+        }
+        if fs::create_dir_all(&saved_dir).is_err() {
+            return moved;
+        }
+        let target = saved_dir.join(&name);
+        if fs::rename(&p, &target).is_ok() {
+            moved.push(target);
+        }
+    }
+    moved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +388,44 @@ mod tests {
         touch(&dir, "PAVISE_1_1_back_lock.mp4");
         touch(&dir, "PAVISE_1_2_back.mp4.part");
         assert!(sweep(&dir, 0, "back", 0).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_secs_round_trips_stamp() {
+        for t in [0u64, 951_782_400, 1_709_164_800, 1_735_689_599, 1_793_741_130] {
+            let name = format!("PAVISE_{}_back.mp4", stamp(t));
+            assert_eq!(file_secs(&name), Some(t), "round trip failed for {}", t);
+        }
+        assert_eq!(file_secs("PAVISE_2026_back.mp4"), None);
+        assert_eq!(file_secs("notes.txt"), None);
+    }
+
+    #[test]
+    fn snapshot_takes_the_last_minutes_and_leaves_the_rest() {
+        let dir = std::env::temp_dir().join(format!("pavise_snap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let now = 1_793_741_130u64; // 2026-11-03 21:25:30 UTC
+        let recent = format!("PAVISE_{}_back.mp4", stamp(now - 60));
+        let old = format!("PAVISE_{}_back.mp4", stamp(now - 3600));
+        let other_tag = format!("PAVISE_{}_front.mp4", stamp(now - 60));
+        let locked = format!("PAVISE_{}_back_lock.mp4", stamp(now - 60));
+        let part = format!("PAVISE_{}_back.mp4.part", stamp(now - 60));
+        for n in [&recent, &old, &other_tag, &locked, &part] {
+            touch(&dir, n);
+        }
+
+        let moved = snapshot(&dir, 5, "back", now);
+        assert_eq!(moved.len(), 1, "moved: {:?}", moved);
+        assert!(dir.join("Saved").join(&recent).exists(), "recent clip must be saved");
+        assert!(!dir.join(&recent).exists(), "and must leave the ring buffer");
+
+        for keep in [&old, &other_tag, &locked, &part] {
+            assert!(dir.join(keep).exists(), "{} must stay put", keep);
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
