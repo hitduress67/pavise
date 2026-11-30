@@ -78,4 +78,6 @@ jobs:
           name: emulator-evidence
           path: |
             screenshot-*.png
+            logcat-*.txt
+            pavise-*.txt
           if-no-files-found: warn
