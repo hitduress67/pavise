@@ -62,9 +62,13 @@ jobs:
           arch: x86_64
           force-avd-creation: false
           disable-animations: true
+          # virtualscene renders through GLES, and on a headless swiftshader host that
+          # fails (the emulator log fills with "Failed to create EGL fence sync"), so
+          # the camera delivers no frames at all. The synthetic `emulated` camera does
+          # not need a working GL pipeline.
           emulator-options: >-
             -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
-            -camera-back virtualscene -camera-front emulated
+            -camera-back emulated -camera-front emulated
           script: bash scripts/emulator-smoke.sh
 
       - name: Upload screenshots and logs
