@@ -729,6 +729,8 @@ struct Session {
     pv_tgt: *mut ACameraOutputTarget,
     session: *mut ACameraCaptureSession,
     request: *mut ACaptureRequest,
+    /// Kept so a rebuild after a preview change uses the same request template.
+    template: ACameraDevice_request_template,
 }
 
 impl Session {
@@ -736,6 +738,7 @@ impl Session {
         dev: *mut ACameraDevice,
         enc: *mut ANativeWindow,
         preview_win: usize,
+        template: ACameraDevice_request_template,
     ) -> Option<Session> {
         let mut s = Session {
             container: std::ptr::null_mut(),
@@ -745,6 +748,7 @@ impl Session {
             pv_tgt: std::ptr::null_mut(),
             session: std::ptr::null_mut(),
             request: std::ptr::null_mut(),
+            template,
         };
 
         if ACaptureSessionOutputContainer_create(&mut s.container).0 != 0 {
@@ -778,12 +782,7 @@ impl Session {
 
         let scb = session_state_callbacks();
         if ACameraDevice_createCaptureSession(dev, s.container, &scb, &mut s.session).0 != 0
-            || ACameraDevice_createCaptureRequest(
-                dev,
-                ACameraDevice_request_template::TEMPLATE_RECORD,
-                &mut s.request,
-            )
-            .0 != 0
+            || ACameraDevice_createCaptureRequest(dev, template, &mut s.request).0 != 0
         {
             s.close();
             return None;
@@ -823,7 +822,7 @@ impl Session {
         preview_win: usize,
     ) -> bool {
         self.close();
-        match Session::build(dev, enc, preview_win) {
+        match Session::build(dev, enc, preview_win, self.template) {
             Some(ns) => {
                 *self = ns;
                 self.start_repeating() == 0
@@ -895,7 +894,12 @@ unsafe fn run_camera(
 
     // --- preview-only: no encoder, no files, just a live view ----------
     if cfg.preview_only {
-        let mut sess = match Session::build(dev, std::ptr::null_mut(), preview.current()) {
+        let mut sess = match Session::build(
+            dev,
+            std::ptr::null_mut(),
+            preview.current(),
+            ACameraDevice_request_template::TEMPLATE_PREVIEW,
+        ) {
             Some(s) => s,
             None => {
                 ACameraDevice_close(dev);
@@ -931,6 +935,15 @@ unsafe fn run_camera(
         sizes.push((1280, 720));
     }
 
+    // Size first, then request template: an emulator HAL — and some OEM firmware —
+    // accepts TEMPLATE_RECORD and then delivers nothing, because the
+    // video-stabilisation settings that template implies are not implemented.
+    let mut candidates: Vec<((i32, i32), ACameraDevice_request_template)> = Vec::new();
+    for (w, h) in &sizes {
+        candidates.push(((*w, *h), ACameraDevice_request_template::TEMPLATE_RECORD));
+        candidates.push(((*w, *h), ACameraDevice_request_template::TEMPLATE_PREVIEW));
+    }
+
     let mut chosen: Option<(
         *mut AMediaCodec,
         *mut ANativeWindow,
@@ -940,7 +953,9 @@ unsafe fn run_camera(
         Option<Seg>,
     )> = None;
     let mut last_err = "encoder setup failed".to_string();
-    for (w, h) in sizes {
+    let total = candidates.len();
+    for (ci, ((w, h), template)) in candidates.into_iter().enumerate() {
+        let is_last = ci + 1 == total;
         let (codec, surface) = match open_encoder(cfg, w, h) {
             Ok(v) => v,
             Err(e) => {
@@ -948,7 +963,7 @@ unsafe fn run_camera(
                 continue;
             }
         };
-        let sess = match Session::build(dev, surface, preview.current()) {
+        let sess = match Session::build(dev, surface, preview.current(), template) {
             Some(s) => s,
             None => {
                 ANativeWindow_release(surface);
@@ -969,12 +984,11 @@ unsafe fn run_camera(
             continue;
         }
 
-        // An emulator HAL (and more than one OEM firmware) happily accepts the
-        // repeating request and then delivers nothing at a size it advertises. Give
-        // it three seconds to produce one frame; if it does not, rebuild smaller.
-        // Without this the app "records" silence for as long as the user lets it.
+        // Give the pipeline eight seconds to produce one frame. A software-rendered
+        // emulator on two cores can be slow to start, and a real phone that advertises
+        // a size it cannot stream would otherwise record silence indefinitely.
         let before = stats.frames.load(Ordering::Relaxed);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         let mut probe_vfmt: *mut AMediaFormat = std::ptr::null_mut();
         let mut probe_seg: Option<Seg> = None;
         while std::time::Instant::now() < deadline
@@ -993,10 +1007,12 @@ unsafe fn run_camera(
                 stats,
             );
         }
-        if stats.frames.load(Ordering::Relaxed) == before {
+        let got_frames = stats.frames.load(Ordering::Relaxed) > before;
+
+        if !got_frames && !is_last {
             log::warn(&format!(
-                "{} camera: session accepted but no frames arrived at {}x{} — retrying smaller",
-                tag, w, h
+                "{} camera: no frames at {}x{} with {:?} — retrying",
+                tag, w, h, template
             ));
             if let Some(s) = probe_seg.take() {
                 s.close(stats);
@@ -1008,7 +1024,19 @@ unsafe fn run_camera(
             last_err = format!("camera delivered no frames at {}x{}", w, h);
             continue;
         }
-        log::info(&format!("{} camera: frames flowing at {}x{}", tag, w, h));
+        if !got_frames {
+            // Last resort: keep the pipeline rather than giving up, so a slow start
+            // still records. The 15 s stall watchdog reports the truth.
+            log::warn(&format!(
+                "{} camera: no frames yet at {}x{} with {:?} — keeping the pipeline open",
+                tag, w, h, template
+            ));
+        } else {
+            log::info(&format!(
+                "{} camera: frames flowing at {}x{} with {:?}",
+                tag, w, h, template
+            ));
+        }
         chosen = Some((codec, surface, sess, (w, h), probe_vfmt, probe_seg));
         break;
     }

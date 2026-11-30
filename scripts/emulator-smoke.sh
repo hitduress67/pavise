@@ -79,7 +79,9 @@ sleep 20
 adb exec-out screencap -p > screenshot-2-recording.png
 
 say "let the loop close a batch (default batch length is 60 s)"
-sleep 60
+# The engine may spend up to ~32 s probing sizes/templates before frames flow, so
+# allow 60 s of batch plus that.
+sleep 90
 adb shell ls -l "$DIR" 2>/dev/null || adb shell su 0 ls -l "$DIR" 2>/dev/null || echo "  (shell cannot list $DIR — relying on logcat)"
 
 say "native status"
