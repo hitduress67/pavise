@@ -152,6 +152,57 @@ pub fn sweep_parts(dir: &Path, older_than_secs: u64) -> Vec<PathBuf> {
     removed
 }
 
+/// Move `*.mp4.part` files left by a killed process into `Recovered/`
+/// instead of deleting them.
+///
+/// A killed segment has no `moov` atom, so it is not playable as-is —
+/// but deleting it destroys the only copy of the footage before a crash.
+/// Stashing preserves it, keeps it out of the retention sweep (which only
+/// matches `PAVISE_*.mp4`), and lets a future repair pass — or the user,
+/// with ffmpeg — have a go at it. Files younger than `older_than_secs`
+/// are left alone: the segment currently being written is a live `.part`
+/// file too. A matching `.mp4.idx` sidecar, if one exists, moves with it.
+/// `sweep_parts` is kept untouched: the host test
+/// `sweep_parts_only_removes_old_staged_files` depends on it.
+pub fn stash_parts(dir: &Path, older_than_secs: u64) -> Vec<PathBuf> {
+    let cutoff = SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(older_than_secs))
+        .unwrap_or(UNIX_EPOCH);
+    let recovered = dir.join("Recovered");
+    let mut stashed = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            let is_part = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("PAVISE_") && n.ends_with(".mp4.part"))
+                .unwrap_or(false);
+            if !is_part {
+                continue;
+            }
+            let t = fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+            if t >= cutoff {
+                continue;
+            }
+            if fs::create_dir_all(&recovered).is_err() {
+                continue;
+            }
+            let dest = recovered.join(p.file_name().unwrap());
+            if fs::rename(&p, &dest).is_ok() {
+                // The sidecar index is what makes a future repair possible;
+                // move it with the segment, best-effort.
+                let idx_src = p.with_extension("idx");
+                if idx_src.exists() {
+                    let _ = fs::rename(&idx_src, dest.with_extension("idx"));
+                }
+                stashed.push(dest);
+            }
+        }
+    }
+    stashed
+}
+
 /// Inverse of `stamp` for a `PAVISE_YYYYMMDD_HHMMSS...` filename: the UTC second the
 /// segment started, so a snapshot can decide what falls inside the last N minutes
 /// without depending on filesystem timestamps (which the SAF copy resets).

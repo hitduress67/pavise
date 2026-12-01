@@ -805,6 +805,13 @@ public class MainActivity extends Activity {
         svc.setAction(DashcamService.ACTION_START);
         svc.putExtra("retention", prefs.getInt("retention", 15));
         svc.putExtra("mode", prefs.getString("mode", "back"));
+        // App shortcuts can override the camera for one start without
+        // changing the saved preference (shortcuts.xml, mode_override).
+        // Applies to starts in this launch session; the saved mode is
+        // untouched, so the next normal start uses the preference again.
+        if (getIntent() != null && getIntent().getStringExtra("mode_override") != null) {
+            svc.putExtra("mode", getIntent().getStringExtra("mode_override"));
+        }
         svc.putExtra("lens", prefs.getString("lens", "normal"));
         svc.putExtra("audio", prefs.getBoolean("audio", true));
         svc.putExtra("segment", prefs.getInt("segment", 60));

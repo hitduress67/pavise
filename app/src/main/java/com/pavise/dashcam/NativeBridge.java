@@ -51,4 +51,11 @@ public final class NativeBridge {
     public static native String nativeStartPreview(String cfgJson);
 
     public static native void nativeStopPreview();
+
+    /**
+     * Hand the latest timestamp bitmap (RGBA bytes, row-major) to the Rust
+     * overlay holder. Rendered by TimestampOverlay once a second. Stage 1
+     * only stores it; Stage 2 draws it into the encoder surface.
+     */
+    public static native void nativeSetOverlay(int width, int height, byte[] rgba);
 }

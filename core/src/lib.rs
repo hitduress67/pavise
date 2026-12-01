@@ -7,6 +7,10 @@
 //! Android-only modules below are gated so `cargo test` works without the NDK.
 mod util;
 
+/// Shared-microphone fan-out for dual audio. Platform-independent (no NDK
+/// calls), so it is unit-tested on the host like `util`.
+mod audio;
+
 #[cfg(target_os = "android")]
 mod log;
 
@@ -16,6 +20,9 @@ mod cams;
 mod export;
 #[cfg(target_os = "android")]
 mod rec;
+
+#[cfg(target_os = "android")]
+mod overlay;
 
 #[cfg(target_os = "android")]
 mod android_api {
@@ -275,6 +282,7 @@ mod android_api {
             "segments": st.segments.load(std::sync::atomic::Ordering::Relaxed),
             "bytes": st.bytes.load(std::sync::atomic::Ordering::Relaxed),
             "locked": st.locked.load(std::sync::atomic::Ordering::Relaxed),
+            "recovered_parts": st.recovered_parts.load(std::sync::atomic::Ordering::Relaxed),
             "low_space": st.low_space.load(std::sync::atomic::Ordering::Relaxed),
             "last_file": st.last_file.lock().map(|g| g.clone()).unwrap_or_default(),
             "error": st.error.lock().map(|g| g.clone()).unwrap_or_default(),

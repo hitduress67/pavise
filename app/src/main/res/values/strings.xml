@@ -5,4 +5,13 @@
          on the home screen whenever the icon changed, which is not a decision an icon
          setting should make. -->
     <string name="app_name">Pavise</string>
+    <!-- App shortcut labels. shortcutShortLabel/shortcutLongLabel are
+         resource references, not literal text: aapt2 rejects literals
+         here ("incompatible with attribute ... reference"). -->
+    <string name="shortcut_start">Start recording</string>
+    <string name="shortcut_start_long">Start recording</string>
+    <string name="shortcut_front">Front camera</string>
+    <string name="shortcut_front_long">Record with the front camera</string>
+    <string name="shortcut_both">Both cameras</string>
+    <string name="shortcut_both_long">Record with both cameras</string>
 </resources>

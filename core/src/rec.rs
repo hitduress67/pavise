@@ -2,6 +2,7 @@
 //! -> AMediaMuxer, with time-based batch segmentation and a retention ring on disk.
 use std::ffi::{c_void, CString};
 use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use ndk_sys::*;
 
 use crate::cams;
 use crate::log;
-use crate::util::{free_bytes, lock, now_secs, stamp, sweep, sweep_parts};
+use crate::util::{free_bytes, lock, now_secs, stamp, sweep, stash_parts};
 
 const COLOR_FORMAT_SURFACE: i32 = 0x7F00_0789; // AMEDIACODEC__COLOR_FormatSurface
 const AAC_PROFILE_LC: i32 = 2;
@@ -144,6 +145,10 @@ pub struct Cfg {
     pub max_age_days: u32,
     /// Open the cameras for a live view only: no encoder, no files.
     pub preview_only: bool,
+    /// Burn the date/time into the recorded frames. Stage 1 (this patch):
+    /// setting + bitmap plumbing only. The EGL compositing pass that draws
+    /// it into the encoder surface is Stage 2 — see core/src/overlay.rs.
+    pub timestamp_overlay: bool,
 }
 
 impl Cfg {
@@ -162,6 +167,10 @@ impl Cfg {
             max_age_days: g("max_age_days", 0).clamp(0, 3650) as u32,
             preview_only: v
                 .get("preview_only")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            timestamp_overlay: v
+                .get("timestamp_overlay")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false),
         }
@@ -197,6 +206,8 @@ pub struct Stats {
     /// Encoded frames written. Zero after a few seconds means the camera is not
     /// delivering to the encoder and the pipeline should be rebuilt at a lower size.
     pub frames: AtomicU64,
+    /// `.part` files stashed into `Recovered/` on this start, instead of deleted.
+    pub recovered_parts: AtomicU64,
 }
 
 impl Stats {
@@ -272,6 +283,8 @@ struct Seg {
     vtrack: usize,
     atrack: usize,
     _file: File,
+    /// Per-sample index for the segment, written only while it is a `.part`.
+    idx: Option<BufWriter<File>>,
     path: PathBuf,
     start_us: i64,
     /// Generation captured when this segment opened; see Stats::protect_gen.
@@ -291,15 +304,26 @@ impl Seg {
         // incomplete `.part` file instead of a `.mp4` that no player can open.
         let path = dir.join(format!("PAVISE_{}_{}.mp4.part", stamp(now_secs()), tag));
         let file = File::create(&path).ok()?;
+        // Sidecar index for the .part file: one 20-byte record per sample
+        // (track u32, pts i64, size u32, flags u32). Written only while the
+        // segment is a .part and deleted on a clean close. If the process
+        // dies, the index is what lets a future repair rebuild the moov
+        // atom — without it the mdat in a .part file is an unordered bag
+        // of bytes. Best-effort: a segment without an index still records.
+        let idx = File::create(path.with_extension("idx"))
+            .ok()
+            .map(BufWriter::new);
         let muxer = AMediaMuxer_new(file.as_raw_fd(), OutputFormat::AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
         if muxer.is_null() {
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path.with_extension("idx"));
             return None;
         }
         let v = AMediaMuxer_addTrack(muxer, vfmt);
         if v < 0 {
             AMediaMuxer_delete(muxer);
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path.with_extension("idx"));
             return None;
         }
         let mut atrack = NO_TRACK;
@@ -312,6 +336,7 @@ impl Seg {
         if AMediaMuxer_start(muxer).0 != 0 {
             AMediaMuxer_delete(muxer);
             let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path.with_extension("idx"));
             return None;
         }
         Some(Seg {
@@ -319,6 +344,7 @@ impl Seg {
             vtrack: v as usize,
             atrack,
             _file: file,
+            idx,
             path,
             start_us: -1,
             gen,
@@ -336,11 +362,30 @@ impl Seg {
         let mut w = *info;
         w.presentationTimeUs = (info.presentationTimeUs - self.start_us).max(0);
         AMediaMuxer_writeSampleData(self.muxer, track, data, &w);
+        // Sidecar record, buffered — one syscall per segment, not per
+        // sample; flushed on close. pts is rebased to the segment start,
+        // matching the timestamps the muxer wrote.
+        if let Some(idx) = self.idx.as_mut() {
+            let mut rec = [0u8; 20];
+            rec[0..4].copy_from_slice(&(track as u32).to_le_bytes());
+            rec[4..12].copy_from_slice(&w.presentationTimeUs.to_le_bytes());
+            rec[12..16].copy_from_slice(&(info.size as u32).to_le_bytes());
+            rec[16..20].copy_from_slice(&(info.flags as u32).to_le_bytes());
+            let _ = idx.write_all(&rec);
+        }
     }
 
     unsafe fn close(self, stats: &Stats) {
         AMediaMuxer_stop(self.muxer);
         AMediaMuxer_delete(self.muxer);
+
+        // Clean close: the .mp4 is complete, so the sidecar has served its
+        // purpose — remove it, or every finished segment leaves an .idx
+        // file the ring buffer never sweeps.
+        if let Some(mut idx) = self.idx {
+            let _ = idx.flush();
+        }
+        let _ = fs::remove_file(self.path.with_extension("idx"));
 
         // 1) finalise: `.mp4.part` -> `.mp4`, so the file is complete and playable.
         let mut path = self.path.clone();
@@ -621,16 +666,32 @@ impl Recorder {
 
         let stop = Arc::new(AtomicBool::new(false));
         CAMERA_LOST.store(false, Ordering::Release);
+
+        // Dual audio, Stage 1 (skeleton): one mic, two files. The fan-out
+        // is created here and shared with both camera threads in Stage 2;
+        // today each thread still owns its own AudioIn and only the rear
+        // thread captures (see run_camera). Creating it now proves the
+        // plumbing compiles and is host-tested; it changes no behaviour
+        // and the front file is still video-only until Stage 2 lands.
+        // (Placed here, before the engine-start log, so this hunk does
+        // not touch the log block the timestamp patch edits.)
+        let _audio_fanout = if cfg.mode == "both" && cfg.audio {
+            log::info("dual audio: fan-out created (Stage 1 — rear file still carries the only audio track)");
+            Some(std::sync::Arc::new(crate::audio::AudioFanout::new()))
+        } else {
+            None
+        };
         stats.active.store(targets.len() as u64, Ordering::Release);
         stats.running.store(true, Ordering::Release);
 
         log::info(&format!(
-            "engine start: mode={} lens={} seg={}s retention={}min preview={} out={}",
+            "engine start: mode={} lens={} seg={}s retention={}min preview={} timestamp={} out={}",
             cfg.mode,
             cfg.lens,
             cfg.segment_seconds,
             cfg.retention_minutes,
             cfg.preview_only,
+            cfg.timestamp_overlay,
             dir.display()
         ));
         for (id, tag) in &targets {
@@ -651,6 +712,11 @@ impl Recorder {
             // One mic per device: with two pipelines only the rear one captures
             // audio, otherwise the second AAudio open fails (or doubles the sound).
             let want_audio = cfg.audio && tag != "front";
+            // Stage 2 (dual audio): the front thread keeps want_audio=false
+            // for *capture*, but gains an AAC encoder fed from the shared
+            // AudioFanout — see dual-audio-NOTES.md. Do not flip this line
+            // until the fan-out, the per-thread encoders and the priming
+            // for both of them all exist.
             if cfg.audio && !want_audio {
                 // Say it out loud: a file with no audio track looks like a bug otherwise.
                 log::info(
@@ -1455,8 +1521,23 @@ unsafe fn run_camera(
     }
 
     {
-        // Anything left as `.mp4.part` by a previous kill is unplayable; drop it.
-        sweep_parts(dir, 6 * 3600);
+        // Anything left as `.mp4.part` by a previous kill has no moov atom
+        // and is not playable as-is — but it is the only copy of the
+        // footage before the crash, so stash it in Recovered/ instead of
+        // deleting it. The sidecar .idx file (if any) goes with it; a
+        // future repair pass can rebuild the moov from the index.
+        let stashed = stash_parts(dir, 6 * 3600);
+        if !stashed.is_empty() {
+            stats
+                .recovered_parts
+                .fetch_add(stashed.len() as u64, Ordering::Relaxed);
+            for p in &stashed {
+                log::info(&format!(
+                    "recovered part stashed: {}",
+                    p.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                ));
+            }
+        }
 
         let recording_started = std::time::Instant::now();
         let mut stall_logged = false;
