@@ -237,6 +237,7 @@ public class DashcamService extends Service {
         nb.setContentTitle("Pavise is recording")
                 .setContentText(text + " · " + where)
                 .setSmallIcon(android.R.drawable.presence_video_online)
+                .setColor(0xFFE2622B)
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .addAction(new Notification.Action.Builder(
