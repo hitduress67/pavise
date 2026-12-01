@@ -3,6 +3,32 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.12.0 — a preview that cannot fail to display
+
+Reported again after 0.11.0: "live preview still does not show". This phone accepts the
+camera session, delivers frames, and gives the driver a blank rectangle, so the camera-surface
+route is not the only route worth having.
+
+**Added**
+
+- **An on-screen preview path.** `SoftPreview` reads the camera's YUV frames from an
+  `ImageReader`, turns them into bitmaps and paints them into an `ImageView` at ~5 fps. No
+  `SurfaceView` layer, no `SurfaceTexture`, nothing the HAL can decline — and it uses the same
+  frame channel this phone has already proven it supports, which is how the engine counts
+  frames at all.
+- **Automatic fallback.** If the hardware preview measures flat three samples in a row, the app
+  switches itself to the on-screen path and keeps a picture on screen without the user doing
+  anything.
+- **Settings → Live preview: Automatic / On-screen**, with a plain note that On-screen always
+  shows but costs more CPU.
+- **Diagnostics reports the active path** (`Preview : automatic` or `on-screen (compatibility)`).
+
+**Testing**
+
+- CI forces the on-screen path (`--ez software_preview true`) and asserts the pixels are not
+  flat: **variance 1672 (API 30), 2217 (API 36)**, next to the hardware path's 1963 / 3238.
+  A fallback that is never exercised is not a fallback.
+
 ## 0.11.0 — the live preview actually shows the camera
 
 Reported twice: "previews do not function", then "live preview still does not show". Both
