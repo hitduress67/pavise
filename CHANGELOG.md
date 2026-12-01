@@ -3,6 +3,28 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.14.1 — how to get it, and how to keep it
+
+Obtainium was mentioned but never explained, which assumes everyone already has it.
+
+**Added**
+
+- **Settings → About → Install and update**, which states whether Obtainium is actually installed
+  on this phone and then gives only the steps that apply:
+  - Installed: **Add Pavise to Obtainium** — one tap, using Obtainium's own
+    `obtainium://app/…` link with the repository config, so it opens its confirmation dialog
+    instead of asking anyone to remember and paste a URL.
+  - Not installed: numbered steps, buttons for F-Droid and for Obtainium's GitHub releases, and a
+    redirect link (`apps.obtainium.imranr.dev/redirect`) that tries the app link and falls back to
+    a "get Obtainium" prompt.
+  - Either way: **Copy the repository address**, and **Download the latest APK** with a note that
+    Android's "outside the Play Store" warning is expected and how to allow it once.
+- **Check for updates offers the right APK.** When a newer release exists the dialog now has a
+  *Download APK* button pointing at the asset matching this phone's ABI, so the app is usable
+  without Obtainium at all.
+- **README install section rewritten** around the three real paths: Obtainium, direct APK, and
+  the reason Android's sideload warning appears.
+
 ## 0.14.0 — a screen worth opening, thumbnail clips, About and update checks
 
 **Main screen, rebuilt.** Preview-forward: the live view is bigger (172 dp), the camera mode is

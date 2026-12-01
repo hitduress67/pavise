@@ -357,6 +357,7 @@ public class SettingsActivity extends Activity {
         button.setEnabled(false);
         new Thread(() -> {
             String latest = null;
+            String apk = "";
             String url = AboutActivity.RELEASES;
             String error = null;
             java.net.HttpURLConnection c = null;
@@ -382,6 +383,30 @@ public class SettingsActivity extends Activity {
                     in.close();
                     org.json.JSONObject o = new org.json.JSONObject(buf.toString("UTF-8"));
                     latest = o.optString("tag_name", "");
+                    // Pick the APK for this phone's ABI when the release ships more than one.
+                    String abi = android.os.Build.SUPPORTED_ABIS.length > 0
+                            ? android.os.Build.SUPPORTED_ABIS[0] : "";
+                    org.json.JSONArray assets = o.optJSONArray("assets");
+                    if (assets != null) {
+                        for (int i = 0; i < assets.length(); i++) {
+                            org.json.JSONObject a = assets.optJSONObject(i);
+                            if (a == null) {
+                                continue;
+                            }
+                            String assetName = a.optString("name", "");
+                            String assetUrl = a.optString("browser_download_url", "");
+                            if (!assetName.endsWith(".apk") || assetUrl.isEmpty()) {
+                                continue;
+                            }
+                            if (apk.isEmpty()) {
+                                apk = assetUrl;
+                            }
+                            if (!abi.isEmpty() && assetName.contains(abi)) {
+                                apk = assetUrl;
+                                break;
+                            }
+                        }
+                    }
                     if (latest.startsWith("v")) {
                         latest = latest.substring(1);
                     }
@@ -404,6 +429,7 @@ public class SettingsActivity extends Activity {
             final String found = latest;
             final String err = error;
             final String page = url;
+            final String apkUrl = apk;
             runOnUiThread(() -> {
                 button.setText("Check for updates");
                 button.setEnabled(true);
@@ -440,6 +466,14 @@ public class SettingsActivity extends Activity {
                                     }
                                 } : null)
                         .setNegativeButton(newer ? "Later" : null, null)
+                        .setNeutralButton(newer && !apkUrl.isEmpty() ? "Download APK" : null,
+                                newer && !apkUrl.isEmpty() ? (d, w) -> {
+                                    try {
+                                        startActivity(new Intent(Intent.ACTION_VIEW,
+                                                android.net.Uri.parse(apkUrl)));
+                                    } catch (Throwable ignored) {
+                                    }
+                                } : null)
                         .show();
             });
         }, "pavise-update-check").start();
@@ -605,7 +639,7 @@ public class SettingsActivity extends Activity {
         try {
             return NativeBridge.nativeVersion();
         } catch (Throwable t) {
-            return "0.14.0";
+            return "0.14.1";
         }
     }
 

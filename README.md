@@ -41,21 +41,35 @@ com.pavise.dashcam · v0.9.0 · minSdk 26 · targetSdk 34 · arm64-v8a · GPL-3.
 
 ## Install
 
-**With [Obtainium](https://github.com/ImranR98/Obtainium) — and with updates.** Tap the
-badge above (or add the app manually: Obtainium → *Add App* → paste
-`https://github.com/hitduress67/pavise`). Obtainium reads this repo's releases, compares
-the APK's `versionCode` with what is installed and installs new releases in place, so you
-get every fix without watching the releases page.
+**With [Obtainium](https://github.com/ImranR98/Obtainium) — and with updates.** Obtainium is a
+small free app store that watches GitHub releases; it is how Pavise updates itself without the
+Play Store.
+
+1. Install Obtainium — from [F-Droid](https://f-droid.org/packages/dev.imranr.obtainium/) or from
+   [its GitHub releases](https://github.com/ImranR98/Obtainium/releases).
+2. In Pavise, open **Settings → About Pavise** and tap **Add Pavise to Obtainium**. That hands
+   Obtainium a `obtainium://app/…` link containing the repository address; it shows its own
+   confirmation and adds the app in one tap. If you would rather do it by hand: Obtainium →
+   *Add App* → paste `https://github.com/hitduress67/pavise`.
+
+From then on Obtainium compares each release's `versionCode` with what is installed and installs
+new versions in place, picking the APK that matches your phone's ABI. Pavise can also check on
+demand: **Settings → Check for updates**, which asks the GitHub releases API and offers the
+matching APK.
 
 That works because the signing key never changes: every release is signed with the same
 certificate (SHA-256 `4e51d9be…4416ca`, checked automatically by
 `.github/workflows/release.yml` before publishing). A release signed with a different key
 would be rejected by Android as an update — the workflow fails rather than ship it.
 
-**Manual:**
+**No Obtainium?** Download the APK from the [releases page](https://github.com/hitduress67/pavise/releases/latest)
+and install it. Pick `arm64-v8a` for any phone made in the last several years. Android will warn
+that the app comes from outside the Play Store — that is expected for a sideloaded app, and you
+only have to allow it for your browser or file manager once. The cost is that you have to repeat
+the download for each new version.
 
 ```bash
-adb install -r Pavise-0.9.0-arm64-v8a.apk     # from Releases
+adb install -r Pavise-0.14.0-arm64-v8a.apk     # from Releases
 ```
 
 Android will ask for camera, microphone and notification permission on first launch. Pavise
