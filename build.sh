@@ -31,14 +31,35 @@ case "$PLATFORM" in
   */platforms/android-36/android.jar) ;;
   *) echo "platform android-36 required (compileSdk 36); PLATFORM_JAR=$PLATFORM" >&2; exit 1 ;;
 esac
-NDK="${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)}"
 
 # NDK r28+ is required: 16 KB ELF alignment is the default there, and Android 16
 # refuses to load a 64-bit native library whose LOAD segments are 4 KB aligned.
+# Do NOT trust ANDROID_NDK_HOME blindly: the GitHub ubuntu image sets it to its
+# default NDK (27.x), even when a newer r28+ NDK is installed alongside it —
+# trusting it made every CI build die instantly with "NDK r28+ required".
+# Prefer the newest installed NDK that is r28+; fall back to ANDROID_NDK_HOME
+# only if it is itself r28+.
+pick_ndk() {
+  local cand rev major
+  for cand in $(ls -d "$SDK"/ndk/* 2>/dev/null | sort -Vr); do
+    rev="$(sed -n 's/^Pkg.Revision *= *//p' "$cand/source.properties" 2>/dev/null || true)"
+    major="${rev%%.*}"
+    if [ -n "${major:-}" ] && [ "$major" -ge 28 ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  if [ -n "${ANDROID_NDK_HOME:-}" ]; then
+    echo "$ANDROID_NDK_HOME"
+    return 0
+  fi
+  return 1
+}
+NDK="$(pick_ndk || true)"
 NDK_REV="$(sed -n 's/^Pkg.Revision *= *//p' "$NDK/source.properties" 2>/dev/null || true)"
 NDK_MAJOR="${NDK_REV%%.*}"
 if [ -z "${NDK_MAJOR:-}" ] || [ "$NDK_MAJOR" -lt 28 ]; then
-  echo "NDK r28+ required for 16 KB page alignment (found: ${NDK_REV:-unknown} at $NDK)" >&2
+  echo "NDK r28+ required for 16 KB page alignment (found: ${NDK_REV:-unknown} at ${NDK:-none})" >&2
   exit 1
 fi
 
