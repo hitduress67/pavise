@@ -666,6 +666,21 @@ impl Recorder {
 
         let stop = Arc::new(AtomicBool::new(false));
         CAMERA_LOST.store(false, Ordering::Release);
+
+        // Dual audio, Stage 1 (skeleton): one mic, two files. The fan-out
+        // is created here and shared with both camera threads in Stage 2;
+        // today each thread still owns its own AudioIn and only the rear
+        // thread captures (see run_camera). Creating it now proves the
+        // plumbing compiles and is host-tested; it changes no behaviour
+        // and the front file is still video-only until Stage 2 lands.
+        // (Placed here, before the engine-start log, so this hunk does
+        // not touch the log block the timestamp patch edits.)
+        let _audio_fanout = if cfg.mode == "both" && cfg.audio {
+            log::info("dual audio: fan-out created (Stage 1 — rear file still carries the only audio track)");
+            Some(std::sync::Arc::new(crate::audio::AudioFanout::new()))
+        } else {
+            None
+        };
         stats.active.store(targets.len() as u64, Ordering::Release);
         stats.running.store(true, Ordering::Release);
 
@@ -697,6 +712,11 @@ impl Recorder {
             // One mic per device: with two pipelines only the rear one captures
             // audio, otherwise the second AAudio open fails (or doubles the sound).
             let want_audio = cfg.audio && tag != "front";
+            // Stage 2 (dual audio): the front thread keeps want_audio=false
+            // for *capture*, but gains an AAC encoder fed from the shared
+            // AudioFanout — see dual-audio-NOTES.md. Do not flip this line
+            // until the fan-out, the per-thread encoders and the priming
+            // for both of them all exist.
             if cfg.audio && !want_audio {
                 // Say it out loud: a file with no audio track looks like a bug otherwise.
                 log::info(

@@ -7,6 +7,10 @@
 //! Android-only modules below are gated so `cargo test` works without the NDK.
 mod util;
 
+/// Shared-microphone fan-out for dual audio. Platform-independent (no NDK
+/// calls), so it is unit-tested on the host like `util`.
+mod audio;
+
 #[cfg(target_os = "android")]
 mod log;
 
