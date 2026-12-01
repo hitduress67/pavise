@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  App shortcuts (API 25+, minSdk 26). All three launch MainActivity with
+  autostart=true (MainActivity.java:80 reads that extra) and, for the
+  camera shortcuts, a mode_override that MainActivity.toggle() applies
+  for that start without changing the saved preference.
+
+  There is deliberately no "Stop recording" shortcut: shortcut intents
+  are started with startActivity, so they can only launch activities —
+  a shortcut cannot send DashcamService.ACTION_STOP directly. Stopping
+  is via the QS tile, the notification's Stop action, or the main
+  screen. A Stop shortcut would need a MainActivity extra handler as a
+  follow-up; see qs-tile-NOTES.md.
+-->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="start"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_arctic_dark"
+        android:shortcutShortLabel="Start recording"
+        android:shortcutLongLabel="Start recording">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.pavise.dashcam"
+            android:targetClass="com.pavise.dashcam.MainActivity">
+            <extra android:name="autostart" android:value="true" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="start_front"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_arctic_dark"
+        android:shortcutShortLabel="Front camera"
+        android:shortcutLongLabel="Record with the front camera">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.pavise.dashcam"
+            android:targetClass="com.pavise.dashcam.MainActivity">
+            <extra android:name="autostart" android:value="true" />
+            <extra android:name="mode_override" android:value="front" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="start_both"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_arctic_dark"
+        android:shortcutShortLabel="Both cameras"
+        android:shortcutLongLabel="Record with both cameras">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.pavise.dashcam"
+            android:targetClass="com.pavise.dashcam.MainActivity">
+            <extra android:name="autostart" android:value="true" />
+            <extra android:name="mode_override" android:value="both" />
+        </intent>
+    </shortcut>
+</shortcuts>
