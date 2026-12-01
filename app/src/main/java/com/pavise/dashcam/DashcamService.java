@@ -356,6 +356,19 @@ public class DashcamService extends Service {
                 if (!wantRecording) {
                     break;
                 }
+                // Test hook: `touch <files>/kill-engine` stops the engine while leaving the
+                // user's intent alone. adb cannot start a foreground service from the shell on
+                // modern Android, so this is how the recovery path gets exercised in CI.
+                File sentinel = new File(getFilesDir(), "kill-engine");
+                if (sentinel.isFile() && sentinel.delete()) {
+                    Log.i(TAG, "test hook: engine stopped with recording still wanted");
+                    try {
+                        NativeBridge.nativeStop();
+                    } catch (Throwable t) {
+                        Log.w(TAG, "test hook: nativeStop failed", t);
+                    }
+                    continue;
+                }
                 boolean alive = engineRunning();
                 isRunning = alive;
                 if (alive) {

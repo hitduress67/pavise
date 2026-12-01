@@ -138,10 +138,12 @@ adb shell ls -l "$DIR" 2>/dev/null || adb shell su 0 ls -l "$DIR" 2>/dev/null ||
 say "the supervisor must bring a stopped engine back"
 # A dashcam that dies when another app borrows the camera is not a dashcam. Kill the engine
 # behind the service's back (the hook leaves the user's intent intact) and require recovery.
-adb shell am start-foreground-service -n "$PKG/.DashcamService" \
-  -a com.pavise.dashcam.KILL_ENGINE >/dev/null 2>&1 || \
-  adb shell am startservice -n "$PKG/.DashcamService" \
-    -a com.pavise.dashcam.KILL_ENGINE >/dev/null 2>&1 || true
+# adb shell cannot start a foreground service on modern Android (uid 2000 is background), so
+# the service watches for a sentinel file instead. Needs root to write into app-private files.
+adb root >/dev/null 2>&1 && sleep 2
+adb shell "touch /data/data/$PKG/files/kill-engine" || \
+  adb shell "echo x > /data/data/$PKG/files/kill-engine"
+adb shell "ls -l /data/data/$PKG/files/kill-engine" 2>/dev/null | sed 's/^/  sentinel: /' 
 RESUMED=0
 for _ in $(seq 1 20); do
   sleep 2
