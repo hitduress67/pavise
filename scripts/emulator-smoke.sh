@@ -56,21 +56,50 @@ dump_logcat launch
 # button is the better test anyway: it covers the UI, the permission check and the
 # preview-shutdown-before-record sequence a direct service call would skip.
 #
-# uiautomator dump waits for the window to go idle, which a live preview never does, so
-# each attempt costs ~13 s and the whole test missed its window. Tap the one large
-# control proportionally instead, and verify by logcat and the resumed activity.
-tap_primary() {
+# The primary button's height depends on what else the screen is showing (the setup card
+# appears whenever a permission or the battery exemption is missing), so a single
+# hard-coded fraction breaks the moment the layout changes. Find the button by its label
+# instead, and sweep the middle of the screen as a fallback.
+dump_tree() {
+  adb shell rm -f /sdcard/ui.xml >/dev/null 2>&1 || true
+  timeout 25 adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
+  adb pull /sdcard/ui.xml ui.xml >/dev/null 2>&1 || true
+}
+
+find_label() {   # $1 = visible label; prints "x y"
+  dump_tree
+  python3 scripts/find_node.py ui.xml "$1" 2>/dev/null | head -1
+}
+
+tap_label() {    # $1 = label, $2 = logcat pattern that proves it worked
+  xy=$(find_label "$1" || true)
+  if [ -n "$xy" ]; then
+    echo "  \"$1\" at $xy (accessibility tree)"
+    adb shell input tap $xy
+    return 0
+  fi
   size=$(adb shell wm size | tr -d '\r' | awk -F'[: x]+' 'END{print $(NF-1)"x"$NF}')
   W=${size%x*}
   H=${size#*x}
   X=$((W / 2))
-  Y=$((H * 627 / 1000))
-  echo "  tapping ($X,$Y) of ${W}x${H}"
-  adb shell input tap "$X" "$Y"
+  for frac in 620 700 780 560 860; do
+    Y=$((H * frac / 1000))
+    echo "  no \"$1\" in the tree; tapping ($X,$Y) of ${W}x${H}"
+    adb shell input tap "$X" "$Y"
+    sleep 4
+    if [ -n "$2" ] && adb logcat -d -s Pavise:V 2>/dev/null | grep -q "$2"; then
+      return 0
+    fi
+  done
+  return 1
 }
 
+say "scroll the main screen so the primary button is on screen"
+adb shell input swipe "$((320 / 2))" $((640 * 3 / 4)) "$((320 / 2))" $((640 / 4)) 300 || true
+sleep 2
+
 say "press Start recording"
-tap_primary
+tap_label "Start recording" "engine start.*preview=false" || echo "  (no tap confirmed; assertions below decide)"
 sleep 3
 state "right after tap"
 sleep 17
@@ -83,7 +112,7 @@ sleep 90
 adb shell ls -l "$DIR" 2>/dev/null || adb shell su 0 ls -l "$DIR" 2>/dev/null || echo "  (shell cannot list $DIR)"
 
 say "press Stop recording"
-tap_primary
+tap_label "Stop recording" "closed PAVISE_" || echo "  (no stop confirmed)"
 sleep 5
 state "after stop"
 adb exec-out screencap -p > screenshot-3-stopped.png
