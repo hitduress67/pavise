@@ -249,19 +249,31 @@ public class SettingsActivity extends Activity {
         batteryBtn = Ui.button(this, "", Ui.ACCENT);
         batteryBtn.setOnClickListener(v -> Battery.requestExemption(this));
         bg.addView(batteryBtn);
-        TextView bgHint = Ui.text(this,
-                "Android may kill background apps to save power. Exempting Pavise is what "
+        TextView bgHint = Ui.text(this, BuildFlavour.IS_PLAY
+                ? "Android may kill background apps to save power. This opens the system"
+                        + " battery settings — find Pavise there and choose “Don't optimise”."
+                : "Android may kill background apps to save power. Exempting Pavise is what "
                         + "keeps recording alive with the screen off.", 10f, Ui.DIM);
         bgHint.setPadding(0, Ui.dp(this, 10), 0, 0);
         bg.addView(bgHint);
 
-        TextView autoLabel = Ui.fieldLabel(this, "Resume after reboot");
+        TextView autoLabel = Ui.fieldLabel(this, "After a reboot");
         autoLabel.setPadding(0, Ui.dp(this, 16), 0, 0);
         bg.addView(autoLabel);
         Ui.Segmented segAuto = new Ui.Segmented(this, new String[]{"Off", "On"},
                 prefs.getBoolean("autostart", false) ? 1 : 0,
                 i -> prefs.edit().putBoolean("autostart", i == 1).apply());
         addTop(bg, segAuto, 8);
+        // Both flavours: Android will not let a rebooted phone start a
+        // camera/microphone foreground service on its own, so "On" means a
+        // notification to tap, not a silent resume. The preference key is
+        // unchanged ("autostart"), so existing installs keep their setting.
+        TextView autoHint = Ui.text(this,
+                "Pavise cannot restart recording by itself after a reboot — Android blocks"
+                        + " camera access from the background. With this on, you get a"
+                        + " notification after a restart; one tap resumes recording.", 10f, Ui.DIM);
+        autoHint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        bg.addView(autoHint);
         thermalRow = Ui.text(this, "", 10f, Ui.DIM);
         thermalRow.setPadding(0, Ui.dp(this, 10), 0, 0);
         bg.addView(thermalRow);
@@ -321,15 +333,18 @@ public class SettingsActivity extends Activity {
             }
         });
         addTop(about, aboutBtn, 0);
-        final TextView updateBtn = Ui.button(this, "Check for updates", Ui.ACCENT);
-        updateBtn.setBackground(Ui.round(Ui.SURF2, Ui.dp(this, 14)));
-        updateBtn.setOnClickListener(v -> checkForUpdates(updateBtn));
-        addTop(about, updateBtn, 8);
-        TextView aboutHint = Ui.text(this,
-                "Pavise updates itself through Obtainium. This button only asks GitHub what the"
-                        + " latest release is.", 10f, Ui.DIM);
-        aboutHint.setPadding(0, Ui.dp(this, 8), 0, 0);
-        about.addView(aboutHint);
+        // The update check lives in the GitHub source set only. The Play
+        // flavour has no update code at all — updates come from Google Play —
+        // so there is nothing to attach here.
+        if (BuildFlavour.IS_GITHUB) {
+            UpdateCheck.attach(this, about);
+        } else {
+            TextView playHint = Ui.text(this,
+                    "Updates come from Google Play. This build has no in-app update"
+                            + " check.", 10f, Ui.DIM);
+            playHint.setPadding(0, Ui.dp(this, 8), 0, 0);
+            about.addView(playHint);
+        }
         root.addView(about);
 
         root.addView(Ui.sectionLabel(this, "DIAGNOSTICS"));
@@ -345,7 +360,7 @@ public class SettingsActivity extends Activity {
         diag.addView(diagHint);
         root.addView(diag);
 
-        TextView ver = Ui.text(this, "Pavise " + version(), 10f, Ui.DIM);
+        TextView ver = Ui.text(this, "Pavise " + version() + " · " + BuildFlavour.DIST, 10f, Ui.DIM);
         ver.setGravity(Gravity.CENTER);
         ver.setPadding(0, Ui.dp(this, 18), 0, 0);
         root.addView(ver);
@@ -360,173 +375,9 @@ public class SettingsActivity extends Activity {
      * The native engine mirrors its log to a file in the recording directory, so the
      * camera/encoder reasons travel with the report instead of needing adb.
      */
-    /**
-     * Ask GitHub for the latest release tag and compare it with what is installed.
-     *
-     * Deliberately a button and not a background poll: a dashcam that phones home unasked is
-     * not a dashcam anyone should install. Nothing is uploaded, and the only request carries no
-     * identity beyond a User-Agent.
-     */
-    private void checkForUpdates(final TextView button) {
-        final String installed = installedVersion();
-        button.setText("Checking…");
-        button.setEnabled(false);
-        new Thread(() -> {
-            String latest = null;
-            String apk = "";
-            String url = AboutActivity.RELEASES;
-            String error = null;
-            java.net.HttpURLConnection c = null;
-            try {
-                c = (java.net.HttpURLConnection) new java.net.URL(
-                        "https://api.github.com/repos/hitduress67/pavise/releases/latest")
-                        .openConnection();
-                c.setRequestProperty("User-Agent", "Pavise/" + installed);
-                c.setRequestProperty("Accept", "application/vnd.github+json");
-                c.setConnectTimeout(8000);
-                c.setReadTimeout(8000);
-                int code = c.getResponseCode();
-                if (code != 200) {
-                    error = "GitHub answered " + code;
-                } else {
-                    java.io.InputStream in = c.getInputStream();
-                    java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
-                    byte[] chunk = new byte[4096];
-                    int n;
-                    while ((n = in.read(chunk)) > 0) {
-                        buf.write(chunk, 0, n);
-                    }
-                    in.close();
-                    org.json.JSONObject o = new org.json.JSONObject(buf.toString("UTF-8"));
-                    latest = o.optString("tag_name", "");
-                    // Pick the APK for this phone's ABI when the release ships more than one.
-                    String abi = android.os.Build.SUPPORTED_ABIS.length > 0
-                            ? android.os.Build.SUPPORTED_ABIS[0] : "";
-                    org.json.JSONArray assets = o.optJSONArray("assets");
-                    if (assets != null) {
-                        for (int i = 0; i < assets.length(); i++) {
-                            org.json.JSONObject a = assets.optJSONObject(i);
-                            if (a == null) {
-                                continue;
-                            }
-                            String assetName = a.optString("name", "");
-                            String assetUrl = a.optString("browser_download_url", "");
-                            if (!assetName.endsWith(".apk") || assetUrl.isEmpty()) {
-                                continue;
-                            }
-                            if (apk.isEmpty()) {
-                                apk = assetUrl;
-                            }
-                            if (!abi.isEmpty() && assetName.contains(abi)) {
-                                apk = assetUrl;
-                                break;
-                            }
-                        }
-                    }
-                    if (latest.startsWith("v")) {
-                        latest = latest.substring(1);
-                    }
-                    String html = o.optString("html_url", "");
-                    if (!html.isEmpty()) {
-                        url = html;
-                    }
-                }
-            } catch (Throwable t) {
-                error = t.getClass().getSimpleName() + (t.getMessage() == null
-                        ? "" : ": " + t.getMessage());
-            } finally {
-                if (c != null) {
-                    try {
-                        c.disconnect();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-            final String found = latest;
-            final String err = error;
-            final String page = url;
-            final String apkUrl = apk;
-            runOnUiThread(() -> {
-                button.setText("Check for updates");
-                button.setEnabled(true);
-                if (err != null) {
-                    new AlertDialog.Builder(this)
-                            .setTitle("Could not check")
-                            .setMessage(err + "\n\nNo internet, or GitHub is unreachable. "
-                                    + "Obtainium will still pick updates up on its own.")
-                            .setPositiveButton("OK", null)
-                            .show();
-                    return;
-                }
-                if (found == null || found.isEmpty()) {
-                    new AlertDialog.Builder(this)
-                            .setTitle("Could not read the release")
-                            .setMessage("GitHub answered but reported no release tag.")
-                            .setPositiveButton("OK", null)
-                            .show();
-                    return;
-                }
-                boolean newer = compareVersions(found, installed) > 0;
-                new AlertDialog.Builder(this)
-                        .setTitle(newer ? "Version " + found + " is available"
-                                : "You are up to date")
-                        .setMessage("Installed: " + installed + "\nLatest release: " + found
-                                + (newer ? "\n\nObtainium installs it for you. To install it "
-                                + "now, open the release page." : ""))
-                        .setPositiveButton(newer ? "Open release" : "OK",
-                                newer ? (d, w) -> {
-                                    try {
-                                        startActivity(new Intent(Intent.ACTION_VIEW,
-                                                android.net.Uri.parse(page)));
-                                    } catch (Throwable ignored) {
-                                    }
-                                } : null)
-                        .setNegativeButton(newer ? "Later" : null, null)
-                        .setNeutralButton(newer && !apkUrl.isEmpty() ? "Download APK" : null,
-                                newer && !apkUrl.isEmpty() ? (d, w) -> {
-                                    try {
-                                        startActivity(new Intent(Intent.ACTION_VIEW,
-                                                android.net.Uri.parse(apkUrl)));
-                                    } catch (Throwable ignored) {
-                                    }
-                                } : null)
-                        .show();
-            });
-        }, "pavise-update-check").start();
-    }
-
-    private String installedVersion() {
-        try {
-            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-        } catch (Throwable t) {
-            return "?";
-        }
-    }
-
-    /** 1 when {@code a} is newer than {@code b}. Missing parts count as 0. */
-    private static int compareVersions(String a, String b) {
-        String[] pa = a.split("[.-]");
-        String[] pb = b.split("[.-]");
-        for (int i = 0; i < Math.max(pa.length, pb.length); i++) {
-            int x = 0, y = 0;
-            try {
-                x = i < pa.length ? Integer.parseInt(pa[i].replaceAll("[^0-9]", "")) : 0;
-            } catch (Throwable ignored) {
-            }
-            try {
-                y = i < pb.length ? Integer.parseInt(pb[i].replaceAll("[^0-9]", "")) : 0;
-            } catch (Throwable ignored) {
-            }
-            if (x != y) {
-                return x > y ? 1 : -1;
-            }
-        }
-        return 0;
-    }
-
     private void showDiagnostics() {
         final StringBuilder sb = new StringBuilder();
-        sb.append("Pavise ").append(version()).append('\n');
+        sb.append("Pavise ").append(version()).append(" (").append(BuildFlavour.DIST).append(")").append('\n');
         sb.append("Android ").append(android.os.Build.VERSION.RELEASE)
                 .append(" (API ").append(android.os.Build.VERSION.SDK_INT).append(")\n");
         sb.append(android.os.Build.MANUFACTURER).append(' ')
