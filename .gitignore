@@ -17,3 +17,6 @@ __pycache__/
 *.pyc
 .idea/
 .DS_Store
+
+# local agent notes - not part of the project
+AGENTS.md
