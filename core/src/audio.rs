@@ -128,11 +128,14 @@ mod tests {
         let mut slow = 0u64;
         let mut fast = 0u64;
         let chunk = vec![0xAAu8; 512 * 1024];
-        f.push(&chunk);
-        f.push(&chunk);
-        f.push(&chunk);
-        // fast keeps up; slow never reads, so the ring overwrites it.
-        assert_eq!(f.read(&mut fast).len(), 3 * 512 * 1024);
+        // Fast keeps up by reading after every push; slow never reads, so
+        // the ring overwrites it. (A consumer that has not read yet has
+        // also fallen behind -- it resyncs at the oldest byte held, so
+        // "fast reads everything at the end" cannot hold for a 1 MiB ring.)
+        for _ in 0..3 {
+            f.push(&chunk);
+            assert_eq!(f.read(&mut fast).len(), 512 * 1024);
+        }
         let got = f.read(&mut slow);
         assert_eq!(got.len(), FANOUT_CAPACITY_BYTES);
         assert!(f.dropped() > 0, "loss must be counted, not hidden");
