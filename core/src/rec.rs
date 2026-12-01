@@ -1,5 +1,6 @@
 //! Recording engine: Camera2 NDK -> MediaCodec (H.264) + AAudio/MediaCodec (AAC)
 //! -> AMediaMuxer, with time-based batch segmentation and a retention ring on disk.
+use std::collections::HashSet;
 use std::ffi::{c_void, CString};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -7,14 +8,14 @@ use std::os::fd::AsRawFd;
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use ndk_sys::*;
 
 use crate::cams;
 use crate::log;
-use crate::util::{free_bytes, lock, now_secs, stamp, sweep, stash_parts};
+use crate::util::{free_bytes, lock, now_secs, stamp, sweep, stash_parts_except};
 
 const COLOR_FORMAT_SURFACE: i32 = 0x7F00_0789; // AMEDIACODEC__COLOR_FormatSurface
 const AAC_PROFILE_LC: i32 = 2;
@@ -51,6 +52,33 @@ const RECENT_CAP: usize = 8;
 /// revoked it). The capture loop reads this and stops with a real error instead of
 /// polling a dead device and recording nothing.
 static CAMERA_LOST: AtomicBool = AtomicBool::new(false);
+
+/// Paths of `.part` segments this process is currently writing, one per
+/// open `Seg`. `Seg::open` registers its path BEFORE creating the file
+/// and `Seg::close` (and every open-failure path) unregisters it, so the
+/// repair sweep can tell a live segment from an orphaned one without any
+/// age guess — the 6 h gate that used to do this job silently skipped
+/// every kill the user relaunched within 6 h (see `stash_parts_except`).
+static LIVE_PARTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn live_parts() -> &'static Mutex<HashSet<PathBuf>> {
+    LIVE_PARTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Drop `path` from the live-segment registry (Seg::open failure paths
+/// and Seg::close).
+fn unlive(path: &Path) {
+    if let Ok(mut live) = live_parts().lock() {
+        live.remove(path);
+    }
+}
+
+/// Serialises the stash+repair sweep at the start of `run_camera`: in
+/// `both` mode two camera threads run it, and two concurrent
+/// `repair_recovered` sweeps would both attempt the same stashed file
+/// (one repairs it, the other logs a spurious FAILED line for a file
+/// that is already gone).
+static REPAIR_SWEEP_LOCK: Mutex<()> = Mutex::new(());
 
 unsafe extern "C" fn on_device_disconnected(_ctx: *mut c_void, _dev: *mut ACameraDevice) {
     CAMERA_LOST.store(true, Ordering::Release);
@@ -341,7 +369,18 @@ impl Seg {
         // atom. A process kill mid-segment therefore leaves an obviously
         // incomplete `.part` file instead of a `.mp4` that no player can open.
         let path = dir.join(format!("PAVISE_{}_{}.mp4.part", stamp(now_secs()), tag));
-        let file = File::create(&path).ok()?;
+        // Register BEFORE the file exists: the repair sweep must never see
+        // a live segment as an orphan, not even for an instant.
+        if let Ok(mut live) = live_parts().lock() {
+            live.insert(path.clone());
+        }
+        let file = match File::create(&path) {
+            Ok(f) => f,
+            Err(_) => {
+                unlive(&path);
+                return None;
+            }
+        };
         // Sidecar index for the .part file: one 20-byte record per sample
         // (track u32, pts i64, size u32, flags u32). Written only while the
         // segment is a .part and deleted on a clean close. If the process
@@ -354,12 +393,14 @@ impl Seg {
         let mut idx_file = File::create(path.with_extension("idx")).ok();
         let muxer = AMediaMuxer_new(file.as_raw_fd(), OutputFormat::AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
         if muxer.is_null() {
+            unlive(&path);
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(path.with_extension("idx"));
             return None;
         }
         let v = AMediaMuxer_addTrack(muxer, vfmt);
         if v < 0 {
+            unlive(&path);
             AMediaMuxer_delete(muxer);
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(path.with_extension("idx"));
@@ -373,6 +414,7 @@ impl Seg {
             }
         }
         if AMediaMuxer_start(muxer).0 != 0 {
+            unlive(&path);
             AMediaMuxer_delete(muxer);
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(path.with_extension("idx"));
@@ -430,8 +472,7 @@ impl Seg {
         let mut w = *info;
         w.presentationTimeUs = (info.presentationTimeUs - self.start_us).max(0);
         AMediaMuxer_writeSampleData(self.muxer, track, data, &w);
-        // Sidecar record, buffered — one syscall per segment, not per
-        // sample; flushed on close. pts is rebased to the segment start,
+        // Sidecar record. pts is rebased to the segment start,
         // matching the timestamps the muxer wrote.
         if let Some(idx) = self.idx.as_mut() {
             let mut rec = [0u8; 20];
@@ -440,6 +481,15 @@ impl Seg {
             rec[12..16].copy_from_slice(&(info.size as u32).to_le_bytes());
             rec[16..20].copy_from_slice(&(info.flags as u32).to_le_bytes());
             let _ = idx.write_all(&rec);
+            // Force-stop durability: a BufWriter holds up to 8 KiB
+            // (~400 records) in userspace, and a kill loses all of it —
+            // a segment killed in its first seconds would keep a
+            // header-only .idx and be unrepairable. Flushing per record
+            // costs one small write() per sample (~70/s) and makes every
+            // record durable in the kernel the moment it is written.
+            // (A process kill, unlike power loss, never loses what the
+            // kernel already has, so no fsync is needed here.)
+            let _ = idx.flush();
         }
     }
 
@@ -465,6 +515,11 @@ impl Seg {
                 }
             }
         }
+
+        // The segment is a finished `.mp4` now: it is no longer a live
+        // `.part`, so drop it from the registry. This goes after the
+        // rename above — until then the sweep must still see it as live.
+        unlive(&self.path);
 
         // 2) an impact during this segment bumped the generation: lock it. A file
         //    named `_lock.mp4` is skipped by the sweep and by the ring eviction.
@@ -1645,7 +1700,18 @@ unsafe fn run_camera(
         // footage before the crash, so stash it in Recovered/ instead of
         // deleting it. The sidecar .idx file (if any) goes with it; a
         // future repair pass can rebuild the moov from the index.
-        let stashed = stash_parts(dir, 6 * 3600);
+        //
+        // No age gate any more: the old 6 h cutoff also skipped every
+        // kill the user relaunched within 6 h, so the repair sweep below
+        // found nothing and `recovered_parts` stayed 0 (force-stop test,
+        // 2026-12-01). A live segment is recognised by the LIVE_PARTS
+        // registry instead — Seg::open registers before the file exists
+        // — so age 0 is safe. The sweep is serialised: in `both` mode
+        // two camera threads run it at start, and two concurrent sweeps
+        // would both attempt the same stashed file.
+        let _sweep_guard = REPAIR_SWEEP_LOCK.lock().ok();
+        let live = live_parts().lock().map(|g| g.clone()).unwrap_or_default();
+        let stashed = stash_parts_except(dir, 0, &live);
         if !stashed.is_empty() {
             stats
                 .recovered_parts
