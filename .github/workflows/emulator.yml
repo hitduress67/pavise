@@ -59,7 +59,7 @@ jobs:
       - name: Build the emulator ABI
         # No release.keystore in CI, so build.sh generates a throwaway one: Android
         # refuses to install an unsigned APK (INSTALL_PARSE_FAILED_NO_CERTIFICATES).
-        run: ABI=x86_64 ./build.sh
+        run: ABI=x86_64 bash ./build.sh
 
       - name: Verify symbols for x86_64
         run: TRIPLE=x86_64-linux-android python3 check_symbols.py core/target/x86_64-linux-android/release/libpavise.so
