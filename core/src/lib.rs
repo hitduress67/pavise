@@ -25,6 +25,9 @@ mod rec;
 mod overlay;
 
 #[cfg(target_os = "android")]
+mod gl;
+
+#[cfg(target_os = "android")]
 mod android_api {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::{Arc, Mutex, OnceLock};
