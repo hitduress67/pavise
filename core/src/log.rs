@@ -32,7 +32,9 @@ mod imp {
         SINK.get_or_init(|| Mutex::new(None))
     }
 
-    fn append(line: &str) {
+    /// `sync` is for warnings: ordinary lines are buffered, because flushing every line
+    /// means a write syscall per frame while recording.
+    fn append(line: &str, sync: bool) {
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() % 100_000_000)
@@ -40,7 +42,9 @@ mod imp {
         if let Ok(mut g) = sink().lock() {
             if let Some(f) = g.as_mut() {
                 let _ = writeln!(f, "{:>8} {}", ms, line);
-                let _ = f.flush();
+                if sync {
+                    let _ = f.flush();
+                }
             }
         }
     }
@@ -51,7 +55,7 @@ mod imp {
                 __android_log_write(prio, TAG.as_ptr(), c.as_ptr() as *const u8);
             }
         }
-        append(msg);
+        append(msg, prio >= ANDROID_LOG_WARN);
     }
 
     pub fn info(msg: &str) {
@@ -74,7 +78,7 @@ mod imp {
             if let Ok(mut g) = sink().lock() {
                 *g = Some(f);
             }
-            append("---- log started ----");
+            append("---- log started ----", true);
         }
     }
 }

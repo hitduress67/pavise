@@ -186,6 +186,15 @@ echo "preview engines started: ${PREVIEW:-0}"
 if [ "${PREVIEW:-0}" -lt 1 ]; then
   echo "WARN: no preview-only engine started on this image (preview may be unavailable)"
 fi
+# "first encoded frame" must appear once per engine start, not once per frame. The second
+# version logged it on every call, which meant ~30 file writes and fsyncs a second while
+# recording — an IO cost the battery pays for and a log that rotates itself in a minute.
+FIRSTS=$(cat pavise-*.txt 2>/dev/null | grep -c "first encoded frame" || true)
+echo "first-frame lines:   ${FIRSTS:-0} (expect one per engine, not one per frame)"
+if [ "${FIRSTS:-0}" -gt 6 ]; then
+  echo "FAIL: the engine is writing a log line per frame"
+  FAIL=1
+fi
 if [ "${STARTED:-0}" -lt 1 ]; then
   echo "FAIL: no recording engine started — see logcat-recording.txt / pavise-recording.txt"
   FAIL=1

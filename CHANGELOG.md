@@ -3,6 +3,33 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.10.3 — quiet logs, honest messages
+
+The log from a real Galaxy S23 FE (Android 16) showed recording working — three segments,
+25.7 MB, `1920x1080`, `tracks: video+audio` — and also three things worth fixing.
+
+**Fixed**
+
+- **"first encoded frame" was logged on every frame.** `saw_frame` is local to each pump call,
+  so the "first frame" check fired ~30 times a second, and each line was written *and
+  fsynced* to `pavise.log`. That is a file write per frame while recording, and the log
+  rotated itself away within a minute — losing the history that makes it useful. It now logs
+  once per run, and ordinary lines are buffered (warnings still flush).
+- **"configure failed" was a false alarm on Samsung.** Its HAL never reports `onReady` while
+  delivering frames perfectly, so every teardown claimed the session had failed to configure.
+  A session that has delivered frames is now marked as working, and the warning only appears
+  when a session genuinely produced nothing.
+- **"encoder dequeue returned -10000" at stop.** `AMEDIA_ERROR_UNKNOWN` is what a stopped codec
+  returns; the teardown drain is no longer reported as a problem.
+- **1.5 s of dead time on every start.** The engine waited for a ready callback that this HAL
+  never sends. The wait is 600 ms now, and the retry loop remains the safety net; the first
+  frame arrives about a second sooner.
+
+**Testing**
+
+- The emulator job asserts that "first encoded frame" appears at most a handful of times per
+  run, so a per-frame log line cannot come back unnoticed.
+
 ## 0.10.2 — a start failure can no longer hide
 
 Reported from a Galaxy S23 FE on Android 16: every permission granted, battery exemption

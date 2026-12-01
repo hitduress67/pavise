@@ -81,6 +81,10 @@ fn error_name(e: c_int) -> &'static str {
 struct SessionCtx {
     ready: AtomicBool,
     closed: AtomicBool,
+    /// Set once frames are observed from this session. Some HALs — Samsung's, for one —
+    /// never report `onReady` at all while delivering frames perfectly, so readiness alone
+    /// is the wrong test for "did this session work".
+    proved: AtomicBool,
 }
 
 unsafe extern "C" fn on_session_ready(ctx: *mut c_void, _s: *mut ACameraCaptureSession) {
@@ -97,8 +101,8 @@ unsafe extern "C" fn on_session_closed(ctx: *mut c_void, _s: *mut ACameraCapture
         c.closed.store(true, Ordering::Release);
         // A session that closes before it was ever ready is a configure failure, and it
         // used to look exactly like a healthy session that produced no frames.
-        if !c.ready.load(Ordering::Acquire) {
-            log::warn("capture session closed before it was configured — configure failed");
+        if !c.ready.load(Ordering::Acquire) && !c.proved.load(Ordering::Acquire) {
+            log::warn("capture session closed without ever delivering a frame");
         }
     }
     let _ = _s;
@@ -733,10 +737,15 @@ unsafe fn pump_video(
             if !is_csd && info.size > 0 && !vfmt.is_null() {
                 if !saw_frame {
                     saw_frame = true;
-                    log::info(&format!(
-                        "first encoded frame: {} bytes pts={}us",
-                        info.size, info.presentationTimeUs
-                    ));
+                    // Only the first frame of the whole run. `saw_frame` is per call, so the
+                    // old check logged every single frame — 30 lines a second into the log
+                    // file, each with an fsync.
+                    if stats.frames.load(Ordering::Relaxed) == 0 {
+                        log::info(&format!(
+                            "first encoded frame: {} bytes pts={}us",
+                            info.size, info.presentationTimeUs
+                        ));
+                    }
                 }
                 // Count every encoded frame, whether or not it lands in a file. The probe
                 // that decides whether a candidate size/template works reads this counter,
@@ -793,7 +802,11 @@ unsafe fn pump_video(
         {
             break;
         } else {
-            log::warn(&format!("encoder dequeue returned {}", idx));
+            // AMEDIA_ERROR_UNKNOWN (-10000) is what a codec returns once it has been
+            // stopped; the teardown drain is not a fault. Only complain while running.
+            if wait_us > 0 {
+                log::warn(&format!("encoder dequeue returned {}", idx));
+            }
             break;
         }
     }
@@ -874,6 +887,7 @@ impl Session {
             ctx: Box::new(SessionCtx {
                 ready: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                proved: AtomicBool::new(false),
             }),
         };
 
@@ -980,14 +994,21 @@ impl Session {
         false
     }
 
+    /// Record that frames are arriving. Suppresses the "no frames" warning at close.
+    fn mark_proved(&self) {
+        self.ctx.proved.store(true, Ordering::Release);
+    }
+
     unsafe fn start_repeating(&mut self) -> i32 {
         // Waiting for onReady is not politeness: setRepeatingRequest on an unconfigured
         // session returns INVALID_OPERATION on real hardware and the recording never
         // starts, while the emulator HAL accepts it. Retry anyway, because a loaded
         // device can take a moment longer than the wait above.
-        let ready = self.wait_ready(1500);
+        // Short wait only: some HALs never report ready but configure fine, and waiting
+        // longer just delays the first frame. The retry loop below is the real safety net.
+        let ready = self.wait_ready(600);
         if !ready {
-            log::warn("capture session not configured after 1.5s — trying anyway");
+            log::info("capture session reported no ready callback — starting anyway");
         }
         let mut last = 0;
         for attempt in 0..5 {
@@ -1217,6 +1238,9 @@ unsafe fn run_camera(
                                  std::ptr::null_mut());
                 if let Some(r) = reader.as_ref() {
                     r.drain();
+                    if r.count() > 0 {
+                        sess.mark_proved();
+                    }
                     if last_report.elapsed().as_secs() >= 5 {
                         last_report = std::time::Instant::now();
                         log::info(&format!("preview: {} frames delivered", r.count()));
@@ -1337,6 +1361,9 @@ unsafe fn run_camera(
             );
         }
         let got_frames = stats.frames.load(Ordering::Relaxed) > before;
+        if got_frames {
+            sess.mark_proved();
+        }
 
         if !got_frames && !is_last {
             log::warn(&format!(
@@ -1464,6 +1491,9 @@ unsafe fn run_camera(
 
             if let Some(m) = mic.as_mut() {
                 m.drain(&mut seg);
+            }
+            if stats.frames.load(Ordering::Relaxed) > 0 {
+                sess.mark_proved();
             }
             let afmt = mic.as_ref().map(|m| m.fmt).unwrap_or(std::ptr::null_mut());
             // ensure_space() sets the error; stop cleanly instead of writing into a
