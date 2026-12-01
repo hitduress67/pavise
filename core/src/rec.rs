@@ -738,6 +738,11 @@ unsafe fn pump_video(
                         info.size, info.presentationTimeUs
                     ));
                 }
+                // Count every encoded frame, whether or not it lands in a file. The probe
+                // that decides whether a candidate size/template works reads this counter,
+                // and counting only inside the write path made it declare a perfectly
+                // healthy pipeline dead: it tore down working sessions and retried for 32 s.
+                stats.frames.fetch_add(1, Ordering::Relaxed);
                 if seg.is_none() && allow_open {
                     // A segment needs both track formats up front; the video format
                     // arrives first, so audio is safe to attach once `afmt` is known.
@@ -761,7 +766,6 @@ unsafe fn pump_video(
                     let p = AMediaCodec_getOutputBuffer(codec, idx, &mut out_size);
                     if !p.is_null() {
                         s.write(s.vtrack, p, &info);
-                        stats.frames.fetch_add(1, Ordering::Relaxed);
                         stats.bytes.fetch_add(info.size as u64, Ordering::Relaxed);
                         if s.start_us >= 0 && info.presentationTimeUs - s.start_us >= seg_us {
                             if let Some(done) = seg.take() {
