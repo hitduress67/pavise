@@ -34,6 +34,22 @@
 //! clock advancing, orientation, segment rotation) — see `gl-NOTES.md`
 //! §7. Do not call this done until those pass.
 //!
+//! # Device failure 2026-12-01 (Galaxy S23 FE, Android 16) — EGL_BAD_MATCH
+//!
+//! `eglCreateWindowSurface` failed with `EGL error 0x300d`
+//! (EGL_BAD_MATCH) on every run, so the stamp never appeared. Root cause:
+//! setup chose the first recordable ES2 config and never matched the
+//! encoder input surface window's buffer format to it. An encoder input
+//! surface's native window has its own format, and
+//! `eglCreateWindowSurface` requires the config's `EGL_NATIVE_VISUAL_ID`
+//! to match it — on this Samsung HAL the first recordable config did
+//! not. Fix: collect several recordable candidates (RGBA8888, then
+//! opaque RGBX8888) and, per candidate, call
+//! `ANativeWindow_setBuffersGeometry(window, w, h, visual_id)` before
+//! creating the surface, trying the next candidate on failure. The
+//! direct-path fallback is unchanged. Still device-unverified: needs the
+//! S23 FE re-test before this is called working.
+//!
 //! # Threading
 //!
 //! One dedicated render thread owns the EGL context. It is the only thread
@@ -73,7 +89,10 @@ use std::time::Duration;
 
 use jni::objects::{GlobalRef, JValue};
 use jni::{JavaVM, JNIEnv};
-use ndk_sys::{ANativeWindow, ANativeWindow_fromSurface, ANativeWindow_release};
+use ndk_sys::{
+    ANativeWindow, ANativeWindow_fromSurface, ANativeWindow_release,
+    ANativeWindow_setBuffersGeometry,
+};
 
 use crate::overlay;
 
@@ -123,6 +142,12 @@ mod ffi {
     /// window surface on a MediaCodec input surface fails with
     /// EGL_BAD_MATCH on many devices.
     pub const EGL_RECORDABLE_ANDROID: EGLint = 0x3142;
+    /// From `EGL/egl.h`: the native visual (pixel format) of a config.
+    /// The encoder window's buffers must be set to this format with
+    /// `ANativeWindow_setBuffersGeometry` before `eglCreateWindowSurface`,
+    /// or the call fails with EGL_BAD_MATCH on HALs whose default window
+    /// format differs from the chosen config (Samsung, 2026-12-01).
+    pub const EGL_NATIVE_VISUAL_ID: EGLint = 0x302E;
     pub const EGL_VENDOR: EGLint = 0x3053;
     pub const EGL_VERSION: EGLint = 0x3054;
 
@@ -145,6 +170,12 @@ mod ffi {
             configs: *mut EGLConfig,
             config_size: EGLint,
             num_config: *mut EGLint,
+        ) -> EGLBoolean;
+        pub fn eglGetConfigAttrib(
+            dpy: EGLDisplay,
+            config: EGLConfig,
+            attribute: EGLint,
+            value: *mut EGLint,
         ) -> EGLBoolean;
         pub fn eglCreateContext(
             dpy: EGLDisplay,
@@ -500,6 +531,10 @@ struct GlState {
     vm: Option<JavaVM>,
     display: EGLDisplay,
     config: EGLConfig,
+    /// Recordable candidate configs in preference order (RGBA8888, then
+    /// opaque RGBX8888). `attach_surface` tries each until one matches
+    /// the encoder window — see the BAD_MATCH note in the module docs.
+    configs: Vec<EGLConfig>,
     context: EGLContext,
     /// Current encoder window surface, or EGL_NO_SURFACE between segments.
     window_surface: EGLSurface,
@@ -738,33 +773,64 @@ impl GlCompositor {
             // The config MUST be recordable or eglCreateWindowSurface on a
             // MediaCodec input surface fails with EGL_BAD_MATCH on many
             // devices (Grafika / Fadcam use the same attribute list).
-            let attribs: [EGLint; 15] = [
-                EGL_SURFACE_TYPE,
-                EGL_WINDOW_BIT,
-                EGL_RENDERABLE_TYPE,
-                EGL_OPENGL_ES2_BIT,
-                EGL_RED_SIZE,
-                8,
-                EGL_GREEN_SIZE,
-                8,
-                EGL_BLUE_SIZE,
-                8,
-                EGL_ALPHA_SIZE,
-                8,
-                EGL_RECORDABLE_ANDROID,
-                1,
-                EGL_NONE,
-            ];
-            let mut config: EGLConfig = std::ptr::null_mut();
-            let mut nconfigs: EGLint = 0;
-            if eglChooseConfig(display, attribs.as_ptr(), &mut config, 1, &mut nconfigs)
-                == EGL_FALSE
-                || nconfigs == 0
-            {
+            //
+            // And "recordable" alone is not enough: the encoder window's
+            // buffer format must match the config's EGL_NATIVE_VISUAL_ID,
+            // and the first recordable config is the wrong one on some
+            // HALs (Galaxy S23 FE, 2026-12-01: EGL_BAD_MATCH 0x300d on
+            // every run). So collect several candidates in preference
+            // order — RGBA8888 first, then opaque RGBX8888, since many
+            // encoder surfaces are opaque — and let attach_surface try
+            // each one, setting the window geometry from the config's
+            // native visual id first. The context is created from the
+            // first candidate; the working config is recorded on attach.
+            let mut configs: Vec<EGLConfig> = Vec::new();
+            for alpha in [8, 0] {
+                let attribs: [EGLint; 15] = [
+                    EGL_SURFACE_TYPE,
+                    EGL_WINDOW_BIT,
+                    EGL_RENDERABLE_TYPE,
+                    EGL_OPENGL_ES2_BIT,
+                    EGL_RED_SIZE,
+                    8,
+                    EGL_GREEN_SIZE,
+                    8,
+                    EGL_BLUE_SIZE,
+                    8,
+                    EGL_ALPHA_SIZE,
+                    alpha,
+                    EGL_RECORDABLE_ANDROID,
+                    1,
+                    EGL_NONE,
+                ];
+                let mut buf: [EGLConfig; 8] = [std::ptr::null_mut(); 8];
+                let mut nconfigs: EGLint = 0;
+                if eglChooseConfig(
+                    display,
+                    attribs.as_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len() as EGLint,
+                    &mut nconfigs,
+                ) == EGL_FALSE
+                {
+                    continue;
+                }
+                for c in buf.iter().take(nconfigs.max(0) as usize) {
+                    if !c.is_null() && !configs.contains(c) {
+                        configs.push(*c);
+                    }
+                }
+            }
+            if configs.is_empty() {
                 let e = egl_error();
                 let _ = eglTerminate(display);
                 return Err(format!("eglChooseConfig found no recordable ES2 config: {e}"));
             }
+            let config = configs[0];
+            gl_log(
+                4,
+                &format!("EGL: {} recordable ES2 config candidate(s)", configs.len()),
+            );
 
             let ctx_attribs: [EGLint; 3] = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
             let context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctx_attribs.as_ptr());
@@ -908,6 +974,7 @@ impl GlCompositor {
                     vm: Some(vm),
                     display,
                     config,
+                    configs,
                     context,
                     window_surface: EGL_NO_SURFACE,
                     surface_texture,
@@ -1064,27 +1131,73 @@ fn attach_surface(state: &mut GlState, window: *mut ANativeWindow) -> Result<(),
             let _ = eglDestroySurface(state.display, state.window_surface);
             state.window_surface = EGL_NO_SURFACE;
         }
-        let surf = eglCreateWindowSurface(
-            state.display,
-            state.config,
-            window as EGLNativeWindowType,
-            std::ptr::null(),
-        );
-        if surf == EGL_NO_SURFACE {
-            return Err(format!(
-                "eglCreateWindowSurface failed: {}",
-                egl_error()
-            ));
+        // The encoder window's buffer format must match the config: set
+        // the window geometry from each candidate's EGL_NATIVE_VISUAL_ID
+        // before creating the surface, and try the next candidate when
+        // one fails. A single first-match config is what produced
+        // EGL_BAD_MATCH (0x300d) on the S23 FE — the window format there
+        // is not the first recordable config's format.
+        let configs = state.configs.clone();
+        let total = configs.len();
+        let mut last_err = String::from("no recordable config candidates");
+        for (i, cfg) in configs.into_iter().enumerate() {
+            let mut visual_id: EGLint = 0;
+            if eglGetConfigAttrib(state.display, cfg, EGL_NATIVE_VISUAL_ID, &mut visual_id)
+                == EGL_FALSE
+            {
+                last_err = format!("eglGetConfigAttrib failed: {}", egl_error());
+                continue;
+            }
+            // Best effort: some windows reject the geometry call; the
+            // surface creation below is still attempted either way.
+            let gr = ANativeWindow_setBuffersGeometry(
+                window,
+                state.width,
+                state.height,
+                visual_id,
+            );
+            if gr != 0 {
+                gl_log(
+                    5,
+                    &format!(
+                        "ANativeWindow_setBuffersGeometry(visual id {visual_id}) returned {gr}; trying the surface anyway"
+                    ),
+                );
+            }
+            let surf = eglCreateWindowSurface(
+                state.display,
+                cfg,
+                window as EGLNativeWindowType,
+                std::ptr::null(),
+            );
+            if surf == EGL_NO_SURFACE {
+                last_err = egl_error();
+                continue;
+            }
+            state.window_surface = surf;
+            state.config = cfg;
+            if eglMakeCurrent(state.display, surf, surf, state.context) == EGL_FALSE {
+                let e = egl_error();
+                let _ = eglDestroySurface(state.display, surf);
+                state.window_surface = EGL_NO_SURFACE;
+                last_err = format!("eglMakeCurrent failed: {e}");
+                continue;
+            }
+            glViewport(0, 0, state.width, state.height);
+            gl_log(
+                4,
+                &format!(
+                    "EGL window surface attached (config {} of {}, visual id {})",
+                    i + 1,
+                    total,
+                    visual_id
+                ),
+            );
+            return Ok(());
         }
-        state.window_surface = surf;
-        if eglMakeCurrent(state.display, surf, surf, state.context) == EGL_FALSE {
-            let e = egl_error();
-            let _ = eglDestroySurface(state.display, surf);
-            state.window_surface = EGL_NO_SURFACE;
-            return Err(format!("eglMakeCurrent failed: {e}"));
-        }
-        glViewport(0, 0, state.width, state.height);
-        Ok(())
+        Err(format!(
+            "eglCreateWindowSurface failed on all {total} recordable config(s) (last: {last_err})"
+        ))
     }
 }
 
