@@ -6,8 +6,21 @@ name: emulator-smoke
 on:
   push:
     branches: [main]
+    # Docs-only pushes have nothing to smoke-test, and every run is a five-minute
+    # emulator boot.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'branding/**'
   pull_request:
   workflow_dispatch:
+
+# A push supersedes any run still working on the previous commit. Without this, the older
+# run keeps going and eventually fails against code that no longer exists — which arrives
+# as a failure email for a commit nobody cares about. Cancelled runs do not email.
+concurrency:
+  group: emulator-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   smoke:
