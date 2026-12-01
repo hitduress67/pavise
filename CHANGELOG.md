@@ -3,6 +3,37 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.11.0 — the live preview actually shows the camera
+
+Reported twice: "previews do not function", then "live preview still does not show". Both
+times the engine logged that it was running and my frame counter agreed, and both times the
+user was staring at a flat rectangle.
+
+**The cause**
+
+`makePreview()` gave the `SurfaceView` a background of `0xFF15120F` — and that flat colour is
+exactly what a screenshot measured while the log said `preview engine started`. A `SurfaceView`
+lives in its own window layer; the camera was drawing into a buffer that never reached the
+screen, and the view's own background is what the user saw. The "frames delivered" counter was
+counting the camera's second output (an `AImageReader`), which proves the camera worked and
+says nothing about the screen.
+
+**Fixed**
+
+- **`SurfaceView` → `TextureView`.** Composited inside the normal view hierarchy instead of
+  its own layer, so it works inside the scroller and cannot be hidden behind the window. The
+  placeholder colour moved to a frame behind it (`TextureView` refuses a background drawable —
+  it threw `UnsupportedOperationException` and crashed the app until the wrapper went in).
+- **The app now reads its own preview back.** 2 s after the preview starts it renders the view
+  to a bitmap and measures the mean and variance of luminance. A flat rectangle has variance
+  ~0; a camera image does not. The verdict goes to `logcat`, `ui.log` and Diagnostics, and if
+  three samples in a row are flat the main screen says so instead of showing a silent blank
+  rectangle.
+- **Diagnostics shows `ui.log`**, the Java side of the story, next to the native `pavise.log`.
+- **CI fails when the preview variance is ~0**, so a preview that only exists in the log cannot
+  pass again. Current readings: **variance 2884 (API 30), 2515 (API 36)** — versus a flat view
+  before.
+
 ## 0.10.3 — quiet logs, honest messages
 
 The log from a real Galaxy S23 FE (Android 16) showed recording working — three segments,
