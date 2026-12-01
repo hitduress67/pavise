@@ -17,7 +17,7 @@
 //! change to the pipeline, not a patch to this file.
 use std::sync::Mutex;
 
-use jni::objects::JClass;
+use jni::objects::{JByteArray, JClass};
 use jni::sys::{jbyteArray, jint};
 use jni::JNIEnv;
 
@@ -56,13 +56,16 @@ pub fn ready() -> bool {
 
 #[no_mangle]
 pub extern "system" fn Java_com_pavise_dashcam_NativeBridge_nativeSetOverlay(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _cls: JClass,
     width: jint,
     height: jint,
     data: jbyteArray,
 ) {
-    let rgba = match env.convert_byte_array(data) {
+    // jni 0.21: convert_byte_array takes `impl AsRef<JByteArray>`, not a
+    // raw jbyteArray -- passing the raw pointer fails to compile (E0277).
+    let array = unsafe { JByteArray::from_raw(data) };
+    let rgba = match env.convert_byte_array(&array) {
         Ok(v) => v,
         Err(_) => return,
     };
