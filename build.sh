@@ -5,6 +5,11 @@
 #   ABI=x86_64 ./build.sh          # emulator/CI ABI
 #   VERSION=0.9.1 ./build.sh       # override the version taken from the manifest
 #   SIGN=0 ./build.sh              # skip signing (CI smoke test)
+#
+# Requires: SDK platform android-36, build-tools 35+ (zipalign -P 16), NDK r28+
+# (16 KB page alignment is the default there). The script also passes
+# -Wl,-z,max-page-size=16384 explicitly and fails the build if any LOAD segment
+# in libpavise.so is aligned below 16 KB.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,7 +20,22 @@ DIST="$ROOT/dist"
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/android-sdk}}"
 BT="${BUILD_TOOLS:-$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1)}"
 PLATFORM="${PLATFORM_JAR:-$(ls -d "$SDK"/platforms/android-* 2>/dev/null | sort -V | tail -1)/android.jar}"
+
+# compileSdk 36: pin the platform jar instead of silently taking whatever is newest.
+case "$PLATFORM" in
+  */platforms/android-36/android.jar) ;;
+  *) echo "platform android-36 required (compileSdk 36); PLATFORM_JAR=$PLATFORM" >&2; exit 1 ;;
+esac
 NDK="${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)}"
+
+# NDK r28+ is required: 16 KB ELF alignment is the default there, and Android 16
+# refuses to load a 64-bit native library whose LOAD segments are 4 KB aligned.
+NDK_REV="$(sed -n 's/^Pkg.Revision *= *//p' "$NDK/source.properties" 2>/dev/null || true)"
+NDK_MAJOR="${NDK_REV%%.*}"
+if [ -z "${NDK_MAJOR:-}" ] || [ "$NDK_MAJOR" -lt 28 ]; then
+  echo "NDK r28+ required for 16 KB page alignment (found: ${NDK_REV:-unknown} at $NDK)" >&2
+  exit 1
+fi
 
 ABI="${ABI:-arm64-v8a}"
 case "$ABI" in
@@ -32,6 +52,10 @@ TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 TRIPLE_ENV="$(echo "$TRIPLE" | tr 'a-z' 'A-Z' | tr '-' '_')"
 export "CARGO_TARGET_${TRIPLE_ENV}_LINKER=$TOOLCHAIN/$CLANG"
 export "CARGO_TARGET_${TRIPLE_ENV}_AR=$TOOLCHAIN/llvm-ar"
+# 16 KB pages (Android 15+ / Play targetSdk 35+): belt-and-braces next to the NDK r28
+# default, using the flag pair the Android docs prescribe for pre-r28 toolchains.
+# Per-target RUSTFLAGS so host build scripts are unaffected.
+export "CARGO_TARGET_${TRIPLE_ENV}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
 
 echo "==> Pavise $VERSION (code $VERSION_CODE), ABI $ABI, triple $TRIPLE"
 echo "    SDK=$SDK"
@@ -43,6 +67,14 @@ for t in aapt2 d8 zipalign apksigner; do
 done
 [ -f "$PLATFORM" ] || { echo "missing platform jar: $PLATFORM" >&2; exit 1; }
 
+# zipalign -P 16 (below) needs build-tools 35+.
+BT_VER="$(basename "$BT")"
+BT_MAJOR="${BT_VER%%.*}"
+if [ -z "${BT_MAJOR:-}" ] || [ "$BT_MAJOR" -lt 35 ]; then
+  echo "build-tools 35+ required (found: ${BT_VER:-unknown} at $BT)" >&2
+  exit 1
+fi
+
 echo "==> cleaning"
 rm -rf "$OUT"
 mkdir -p "$OUT/compiled" "$OUT/classes" "$OUT/dex" "$OUT/gen" "$OUT/stage/lib/$ABI" "$DIST"
@@ -52,6 +84,18 @@ cd "$ROOT/core"
 CARGO_TARGET_DIR="$ROOT/core/target" cargo build --release --target "$TRIPLE"
 cp "$ROOT/core/target/$TRIPLE/release/libpavise.so" "$OUT/stage/lib/$ABI/"
 ls -lh "$OUT/stage/lib/$ABI/libpavise.so"
+
+echo "==> verify 16 KB page alignment"
+misaligned=0
+while read -r align; do
+  [ "$((align))" -ge 16384 ] || misaligned=1
+done < <("$TOOLCHAIN/llvm-readelf" -lW "$OUT/stage/lib/$ABI/libpavise.so" \
+  | awk '$1 == "LOAD" {print $NF}')
+if [ "$misaligned" -ne 0 ]; then
+  echo "libpavise.so has a LOAD segment aligned below 16 KB — it will not load on 16 KB devices" >&2
+  "$TOOLCHAIN/llvm-readelf" -lW "$OUT/stage/lib/$ABI/libpavise.so" | grep LOAD >&2
+  exit 1
+fi
 
 echo "==> aapt2 compile"
 "$BT/aapt2" compile --dir "$APP/res" -o "$OUT/compiled/res.zip"
@@ -82,7 +126,10 @@ cp "$OUT/base.apk" "$OUT/unsigned.apk"
 ( cd "$OUT/dex" && zip -q -0 "$OUT/unsigned.apk" classes.dex )
 
 echo "==> zipalign"
-"$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+# -P 16 aligns stored .so files to 16 KB inside the APK so the loader can mmap them
+# directly on 16 KB-page devices; without it the system extracts the library at
+# install time instead of loading it straight from the APK.
+"$BT/zipalign" -f -p -P 16 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 
 APK="$DIST/Pavise-$VERSION-$ABI.apk"
 
@@ -112,7 +159,7 @@ fi
 
 echo "==> verify manifest"
 "$BT/aapt2" dump badging "$APK" | grep -E "^package|launchable-activity" | head -3
-"$BT/zipalign" -c -v 4 "$APK" >/dev/null && echo "    zipalign: ok"
+"$BT/zipalign" -c -P 16 -v 4 "$APK" >/dev/null && echo "    zipalign: ok (16 KB .so alignment)"
 
 echo "==> done: $APK"
 ls -lh "$APK"

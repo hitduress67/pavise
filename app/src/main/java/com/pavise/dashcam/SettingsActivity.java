@@ -45,7 +45,10 @@ public class SettingsActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getSharedPreferences(Storage.PREFS, MODE_PRIVATE);
-        setContentView(build());
+        View content = build();
+        setContentView(content);
+        // API 35+ enforces edge-to-edge: draw behind the bars, pad by the insets.
+        Ui.edgeToEdge(this, content);
     }
 
     private View build() {

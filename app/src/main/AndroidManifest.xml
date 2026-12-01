@@ -4,7 +4,7 @@
     android:versionCode="23"
     android:versionName="0.14.1">
 
-    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
 
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Only for the update check in Settings; nothing else leaves the device. -->
@@ -22,12 +22,17 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
+    <!-- Predictive back (API 33+): nothing in the app overrides onBackPressed(), so
+         the system gesture just finishes the foreground activity. API 35+ enables this
+         by default for targetSdk 35+ and ignores the attribute; it still opts in
+         API 33/34 devices. -->
     <application
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher_arctic_dark"
         android:roundIcon="@mipmap/ic_launcher_arctic_dark"
         android:allowBackup="false"
         android:hardwareAccelerated="true"
+        android:enableOnBackInvokedCallback="true"
         android:theme="@style/AppTheme">
 
         <activity
