@@ -42,7 +42,10 @@ public class RecordingsActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         dir = Storage.writeDir(this);
-        setContentView(build());
+        View content = build();
+        setContentView(content);
+        // API 35+ enforces edge-to-edge: draw behind the bars, pad by the insets.
+        Ui.edgeToEdge(this, content);
         render();
     }
 
