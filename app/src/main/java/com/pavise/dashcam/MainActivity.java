@@ -42,6 +42,8 @@ public class MainActivity extends Activity {
     private View dot;
     private LinearLayout previewRow;
     private TextureView previewBack, previewFront;
+    /** Wrappers: a TextureView cannot carry a background, so the placeholder colour lives here. */
+    private View previewBackBox, previewFrontBox;
     /** Kept so the NativeBridge reference can be handed back when the view goes away. */
     private Surface backSurface, frontSurface;
     private boolean lastRunning;
@@ -145,17 +147,17 @@ public class MainActivity extends Activity {
         // ---- live preview (rear + front)
         previewRow = new LinearLayout(this);
         previewRow.setOrientation(LinearLayout.HORIZONTAL);
-        previewBack = makePreview(0);
-        previewFront = makePreview(1);
+        View backBox = makePreview(0);
+        View frontBox = makePreview(1);
 
         LinearLayout.LayoutParams left =
                 new LinearLayout.LayoutParams(0, Ui.dp(this, 132), 1f);
         left.rightMargin = Ui.dp(this, 4);
-        previewRow.addView(previewBack, left);
+        previewRow.addView(backBox, left);
         LinearLayout.LayoutParams right =
                 new LinearLayout.LayoutParams(0, Ui.dp(this, 132), 1f);
         right.leftMargin = Ui.dp(this, 4);
-        previewRow.addView(previewFront, right);
+        previewRow.addView(frontBox, right);
         root.addView(previewRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -254,9 +256,12 @@ public class MainActivity extends Activity {
      * that matters most — can be read back as a bitmap, so the app can check its own preview
      * instead of assuming it works.
      */
-    private TextureView makePreview(final int slot) {
+    private View makePreview(final int slot) {
+        // TextureView throws on setBackgroundDrawable ("doesn't support displaying a background
+        // drawable"), so the placeholder colour goes on a frame behind it.
+        android.widget.FrameLayout box = new android.widget.FrameLayout(this);
+        box.setBackgroundColor(0xFF15120F);
         TextureView v = new TextureView(this);
-        v.setBackgroundColor(0xFF15120F);
         v.setOpaque(true);
         v.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
@@ -283,7 +288,17 @@ public class MainActivity extends Activity {
             public void onSurfaceTextureUpdated(SurfaceTexture st) {
             }
         });
-        return v;
+        box.addView(v, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+        if (slot == 0) {
+            previewBack = v;
+            previewBackBox = box;
+        } else {
+            previewFront = v;
+            previewFrontBox = box;
+        }
+        return box;
     }
 
     private void initLogging() {
@@ -319,27 +334,52 @@ public class MainActivity extends Activity {
      */
     private void schedulePreviewPixelCheck() {
         ui.removeCallbacks(pixelCheck);
-        ui.postDelayed(pixelCheck, 2500);
+        pixelTries = 0;
+        flatSamples = 0;
+        ui.postDelayed(pixelCheck, 2000);
     }
+
+    private int pixelTries;
+    private int flatSamples;
 
     private final Runnable pixelCheck = new Runnable() {
         @Override
         public void run() {
             String report = previewPixelReport();
             if (report == null) {
+                // The view is not ready yet; that is not a verdict.
+                if (++pixelTries < 6) {
+                    ui.postDelayed(this, 2000);
+                }
                 return;
             }
             android.util.Log.i("Pavise", "preview pixels: " + report);
-            try {
-                PaviseLog.note("preview pixels: " + report);
-            } catch (Throwable ignored) {
+            boolean flat = report.contains("flat");
+            if (flat) {
+                flatSamples++;
+                if (flatSamples >= 3) {
+                    previewError = "the preview engine is running but the view is blank";
+                    try {
+                        PaviseLog.note("preview pixels: " + report + " (after " + flatSamples
+                                + " samples)");
+                    } catch (Throwable ignored) {
+                    }
+                    render();
+                }
+                if (++pixelTries < 6) {
+                    ui.postDelayed(this, 2000);
+                }
+            } else {
+                flatSamples = 0;
+                if (previewError.startsWith("the preview engine is running")) {
+                    previewError = "";
+                }
+                try {
+                    PaviseLog.note("preview pixels: " + report);
+                } catch (Throwable ignored) {
+                }
+                render();
             }
-            if (report.contains("flat")) {
-                previewError = "the preview engine is running but the view is blank";
-            } else if (previewError.startsWith("the preview engine is running")) {
-                previewError = "";
-            }
-            render();
         }
     };
 
@@ -444,8 +484,12 @@ public class MainActivity extends Activity {
         String mode = prefs.getString("mode", "back");
         boolean back = !mode.equals("front");
         boolean front = !mode.equals("back");
-        previewBack.setVisibility(back ? View.VISIBLE : View.GONE);
-        previewFront.setVisibility(front ? View.VISIBLE : View.GONE);
+        if (previewBackBox != null) {
+            previewBackBox.setVisibility(back ? View.VISIBLE : View.GONE);
+        }
+        if (previewFrontBox != null) {
+            previewFrontBox.setVisibility(front ? View.VISIBLE : View.GONE);
+        }
         if (!back) attachPreview(0, null);
         if (!front) attachPreview(1, null);
     }
