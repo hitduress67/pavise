@@ -1061,6 +1061,15 @@ struct Session {
     /// Callback context. Boxed so the address handed to the camera stays put; the
     /// callbacks write `ready` when the session finishes configuring.
     ctx: Box<SessionCtx>,
+    /// Contexts of sessions closed by `rebuild`. `ACameraCaptureSession_close`
+    /// is asynchronous: the camera may still deliver onClosed/onReady for a
+    /// closed session after `close()` returns, and those callbacks hold a
+    /// raw pointer to the old context. Dropping the Box in `rebuild` was a
+    /// use-after-free — it produced spurious "capture session closed
+    /// without ever delivering a frame" warnings on the S23 FE (2026-12-01)
+    /// and could read freed memory. Retired contexts stay alive as long
+    /// as this `Session` lives.
+    retired_ctxs: Vec<Box<SessionCtx>>,
 }
 
 impl Session {
@@ -1084,6 +1093,7 @@ impl Session {
                 closed: AtomicBool::new(false),
                 proved: AtomicBool::new(false),
             }),
+            retired_ctxs: Vec::new(),
         };
 
         if ACaptureSessionOutputContainer_create(&mut s.container).0 != 0 {
@@ -1243,7 +1253,21 @@ impl Session {
     ) -> bool {
         self.close();
         match Session::build(dev, enc, preview_win, self.template) {
-            Some(ns) => {
+            Some(mut ns) => {
+                // Keep the old callback context alive (see `retired_ctxs`):
+                // the camera may still call onClosed/onReady on it after
+                // close() returns.
+                let mut retired = std::mem::take(&mut self.retired_ctxs);
+                let old_ctx = std::mem::replace(
+                    &mut self.ctx,
+                    Box::new(SessionCtx {
+                        ready: AtomicBool::new(false),
+                        closed: AtomicBool::new(false),
+                        proved: AtomicBool::new(false),
+                    }),
+                );
+                retired.push(old_ctx);
+                ns.retired_ctxs = retired;
                 *self = ns;
                 self.start_repeating() == 0
             }
@@ -1592,7 +1616,7 @@ unsafe fn run_camera(
         break;
     }
 
-    let (codec, surface, mut sess, used, mut vfmt, mut seg) = match chosen {
+    let (mut codec, mut surface, mut sess, used, mut vfmt, mut seg) = match chosen {
         Some(v) => v,
         None => {
             ACameraDevice_close(dev);
@@ -1607,11 +1631,30 @@ unsafe fn run_camera(
     // encoder's input surface. Any setup failure falls back to the direct
     // path — a missing stamp must never mean a missing recording, and
     // setup fallback does not set stats.error.
+    //
+    // Ordering is the whole fix (S23 FE, 2026-12-01): the probe session
+    // above built a capture session with the encoder surface as its
+    // output target and was streaming into it. A native window has
+    // exactly one producer, so eglCreateWindowSurface on that already
+    // connected window failed BAD_MATCH (0x300d) on every config, and
+    // the failed attach's setBuffersGeometry calls had already rewritten
+    // the encoder surface's format — after which the back camera in
+    // both-mode never produced another frame ("capture session closed
+    // without ever delivering a frame", only the front file saved).
+    // So: close the probe session BEFORE attaching, never touch the
+    // encoder window's geometry (see gl.rs), and on attach failure
+    // rebuild the encoder from scratch rather than trusting a surface
+    // an EGL attempt may have half-connected. The fallback is per
+    // camera: one camera's overlay failure must never kill the other
+    // camera's recording.
     let mut compositor: Option<crate::gl::GlCompositor> = None;
     if cfg.timestamp_overlay {
         match crate::JAVA_VM.get() {
             Some(vm) => match crate::gl::GlCompositor::new_with_vm(vm, used.0, used.1) {
                 Ok(mut g) => {
+                    // Disconnect the probe session from the encoder
+                    // surface before EGL tries to connect to it.
+                    sess.close();
                     let setup = (|| -> Result<(), String> {
                         g.start()?;
                         g.attach_window(surface)?;
@@ -1624,12 +1667,33 @@ unsafe fn run_camera(
                         Ok(()) => compositor = Some(g),
                         Err(e) => {
                             log::warn(&format!("timestamp overlay unavailable: {}", e));
-                            // The rebuild above already closed the direct
-                            // session on failure; restore it before
-                            // continuing unstamped.
                             let _ = g.detach_window();
                             g.stop();
                             drop(g);
+                            // Rebuild the encoder from scratch: the failed
+                            // EGL attach may have left the surface
+                            // half-connected, and a poisoned surface is
+                            // exactly what froze the back camera in
+                            // both-mode. A fresh encoder + fresh direct
+                            // session costs a few hundred ms at start and
+                            // only runs on this failure path.
+                            AMediaCodec_stop(codec);
+                            AMediaCodec_delete(codec);
+                            ANativeWindow_release(surface);
+                            match open_encoder(cfg, used.0, used.1) {
+                                Ok((nc, nsurf)) => {
+                                    codec = nc;
+                                    surface = nsurf;
+                                    vfmt = std::ptr::null_mut();
+                                }
+                                Err(e2) => {
+                                    ACameraDevice_close(dev);
+                                    ACameraManager_delete(mgr);
+                                    return Err(format!(
+                                        "overlay setup failed ({e}) and encoder rebuild failed: {e2}"
+                                    ));
+                                }
+                            }
                             if !sess.rebuild(dev, surface, preview.current()) {
                                 ACameraDevice_close(dev);
                                 ACameraManager_delete(mgr);
@@ -1638,6 +1702,10 @@ unsafe fn run_camera(
                                     e
                                 ));
                             }
+                            log::info(&format!(
+                                "{} camera: overlay unavailable, recording direct on a rebuilt encoder",
+                                tag
+                            ));
                         }
                     }
                 }
@@ -1764,10 +1832,15 @@ unsafe fn run_camera(
             }
 
             // A camera that never delivers a frame is indistinguishable from a slow
-            // one in the status JSON; say so out loud once.
+            // one in the status JSON; say so out loud once. Per camera:
+            // stats.segments is a global closed-segment counter, so once
+            // the *other* camera in both-mode closes a segment this check
+            // would never fire for a frozen camera (S23 FE, 2026-12-01:
+            // back camera produced nothing while front recorded fine).
+            // seg.is_none() is this thread's own open segment.
             if !stall_logged
                 && recording_started.elapsed().as_secs() >= 15
-                && stats.segments.load(Ordering::Relaxed) == 0
+                && seg.is_none()
             {
                 stall_logged = true;
                 log::warn(&format!(
