@@ -3,6 +3,38 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.13.0 — recording recovers by itself
+
+From a Galaxy S23 FE on Android 16: ninety minutes of perfect one-minute segments, then
+
+```
+19585798 camera device disconnected
+19585809 back camera: device lost, stopping
+```
+
+and the drive was unrecorded from that point on. A dashcam that gives up when another app
+borrows the camera is not doing its job, and the old code made it worse: `isRunning` stayed
+`true` on the Java side while the native engine was dead, so nothing ever noticed.
+
+**Added**
+
+- **A supervisor thread** that asks the engine, through `nativeStatus()`, whether it is really
+  recording — every 2 seconds, for as long as the user still wants recording. If the engine is
+  gone it restarts it with backoff (5 s, doubling to 60 s), says so in the notification
+  ("Camera unavailable — retrying"), and logs the recovery to `ui.log` and logcat.
+- **Stopping is still deliberate.** Pressing Stop, or the thermal guard shutting recording down,
+  clears the intent — the supervisor only fights losses the user did not ask for.
+- **`both` mode now says where the sound is.** One microphone means one audio track: the rear
+  file carries it, the front file is video-only by design. That is now logged
+  ("front camera: video only — one microphone, and the rear file carries the sound") and shown
+  as a note in the app instead of looking like a broken file.
+
+**Testing**
+
+- CI stops the engine behind the service's back (test hook `com.pavise.dashcam.KILL_ENGINE`,
+  which stops the engine without clearing the user's intent) and requires the supervisor to log
+  `recording resumed`. Recovery is exercised on every run, not assumed.
+
 ## 0.12.0 — a preview that cannot fail to display
 
 Reported again after 0.11.0: "live preview still does not show". This phone accepts the

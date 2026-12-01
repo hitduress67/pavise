@@ -36,6 +36,8 @@ public class DashcamService extends Service {
 
     public static final String ACTION_START = "com.pavise.dashcam.START";
     public static final String ACTION_STOP = "com.pavise.dashcam.STOP";
+    /** Test hook: stop the engine but leave the user's intent alone, so recovery can be checked. */
+    public static final String ACTION_KILL_ENGINE = "com.pavise.dashcam.KILL_ENGINE";
 
     private static final String TAG = "Pavise";
     private static final String CHAN = "pavise_recording";
@@ -55,6 +57,15 @@ public class DashcamService extends Service {
     private Thread migrator;
     private Thread thermals;
     private volatile boolean watchingThermals;
+    /** The user still wants to be recording, so a stopped engine should be restarted. */
+    private volatile boolean wantRecording;
+    /** Service is alive, engine is not, and a retry is pending. */
+    public static volatile boolean waiting = false;
+    private Thread supervisor;
+    private String recMode = "back";
+    private String recLens = "normal";
+    private boolean recAudio = true;
+    private int recMaxAge = 0;
     private int retention = 15;
     private int segment = 60;
     private ImpactMonitor impact;
@@ -91,8 +102,26 @@ public class DashcamService extends Service {
             // startForegroundService() obliges us to post a notification within ~5s
             // even when we are about to stop; skipping it throws RemoteServiceException.
             startInForeground("Stopping", false);
+            wantRecording = false;
+            waiting = false;
             stopRecording();
             return START_NOT_STICKY;
+        }
+
+        if (ACTION_KILL_ENGINE.equals(action)) {
+            // A foreground service must post its notification promptly, even when it is not
+            // starting anything.
+            try {
+                startInForeground("Loop buffer active", useMic);
+            } catch (Throwable ignored) {
+            }
+            try {
+                NativeBridge.nativeStop();
+            } catch (Throwable t) {
+                Log.w(TAG, "test hook: nativeStop failed", t);
+            }
+            Log.i(TAG, "test hook: engine stopped with recording still wanted");
+            return START_STICKY;
         }
 
         retention = intent != null ? intent.getIntExtra("retention", 15) : 15;
@@ -116,6 +145,10 @@ public class DashcamService extends Service {
         } else {
             audioNote = "";
         }
+        if (micOk && "both".equals(mode)) {
+            // One microphone, two files: the rear file carries the sound.
+            audioNote = "Sound is recorded in the back camera's file (one microphone)";
+        }
         useMic = micOk;
 
         startInForeground("Loop buffer active", micOk);
@@ -129,6 +162,12 @@ public class DashcamService extends Service {
         }
 
         startedAt = System.currentTimeMillis();
+        recMode = mode;
+        recLens = lens;
+        recAudio = audio;
+        recMaxAge = maxAge;
+        wantRecording = true;
+        waiting = false;
         thermalNote = "";
         // Whoever held the camera for the live preview has to let go first. Two
         // clients on one camera makes the HAL disconnect one of them, and the loser
@@ -242,8 +281,8 @@ public class DashcamService extends Service {
         }
     }
 
-    private void startRecording(int retention, String mode, String lens,
-                                boolean audio, int segment, int maxAge, File dir) {
+    /** Start the engine once, with the parameters the user chose. */
+    private boolean startEngine() {
         // Resolution, frame rate and bitrate come from the power profile: the encoder is
         // the dominant consumer, and 1080p30 costs roughly three times 720p24.
         String profile = getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
@@ -254,34 +293,126 @@ public class DashcamService extends Service {
         } else if ("maximum".equals(profile)) {
             bitrate = 24_000_000;
         }
-        final int w = width, h = height, f = fps, br = bitrate;
-
-        new Thread(() -> {
-            try {
-                JSONObject cfg = new JSONObject();
-                cfg.put("retention_minutes", retention);
-                cfg.put("segment_seconds", segment);
-                cfg.put("mode", mode);
-                cfg.put("lens", lens);
-                cfg.put("width", w);
-                cfg.put("height", h);
-                cfg.put("bitrate", br);
-                cfg.put("fps", f);
-                cfg.put("audio", audio);
-                cfg.put("max_age_days", maxAge);
-
-                boolean ok = NativeBridge.nativeStart(cfg.toString(), dir.getAbsolutePath());
-                isRunning = ok;
-                if (!ok) {
-                    Log.e(TAG, "nativeStart refused: " + NativeBridge.nativeStatus());
-                    stopRecording();
-                }
-            } catch (Throwable t) {
-                Log.e(TAG, "startRecording failed", t);
-                isRunning = false;
-                stopRecording();
+        try {
+            JSONObject cfg = new JSONObject();
+            cfg.put("retention_minutes", retention);
+            cfg.put("segment_seconds", segment);
+            cfg.put("mode", recMode);
+            cfg.put("lens", recLens);
+            cfg.put("width", width);
+            cfg.put("height", height);
+            cfg.put("bitrate", bitrate);
+            cfg.put("fps", fps);
+            cfg.put("audio", recAudio);
+            cfg.put("max_age_days", recMaxAge);
+            File dir = Storage.writeDir(this);
+            boolean ok = NativeBridge.nativeStart(cfg.toString(), dir.getAbsolutePath());
+            isRunning = ok;
+            if (!ok) {
+                Log.e(TAG, "nativeStart refused: " + NativeBridge.nativeStatus());
             }
+            return ok;
+        } catch (Throwable t) {
+            Log.e(TAG, "engine start failed", t);
+            isRunning = false;
+            return false;
+        }
+    }
+
+    private void startRecording(int retention, String mode, String lens,
+                                boolean audio, int segment, int maxAge, File dir) {
+        this.retention = retention;
+        this.segment = segment;
+        this.recMode = mode;
+        this.recLens = lens;
+        this.recAudio = audio;
+        this.recMaxAge = maxAge;
+        wantRecording = true;
+        new Thread(() -> {
+            if (!startEngine() && !wantRecording) {
+                stopRecording();
+                return;
+            }
+            startSupervisor();
         }, "pavise-start").start();
+    }
+
+    /**
+     * Keep asking the engine whether it is still recording, and restart it if it is not.
+     *
+     * A dashcam that stops because another app borrowed the camera — which is what happened on
+     * a Galaxy S23 FE after ninety minutes, "camera device disconnected" and then silence for
+     * the rest of the drive — is not doing its job. The engine is the source of truth here, not
+     * a sticky boolean: `nativeStatus()` reports `running`, and only that closes the loop.
+     */
+    private void startSupervisor() {
+        if (supervisor != null && supervisor.isAlive()) {
+            return;
+        }
+        supervisor = new Thread(() -> {
+            long delay = 5000;
+            while (wantRecording) {
+                sleepQuietly(2000);
+                if (!wantRecording) {
+                    break;
+                }
+                boolean alive = engineRunning();
+                isRunning = alive;
+                if (alive) {
+                    if (waiting) {
+                        waiting = false;
+                        delay = 5000;
+                        Log.i(TAG, "recording resumed");
+                        try {
+                            PaviseLog.note("recording resumed by the supervisor");
+                        } catch (Throwable ignored) {
+                        }
+                        try {
+                            startInForeground("Loop buffer active", useMic);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    continue;
+                }
+                waiting = true;
+                Log.w(TAG, "engine is not running — retrying in " + delay + " ms");
+                try {
+                    PaviseLog.note("engine stopped (wantRecording) — retry in " + delay + " ms");
+                } catch (Throwable ignored) {
+                }
+                try {
+                    startInForeground("Camera unavailable — retrying", false);
+                } catch (Throwable ignored) {
+                }
+                sleepQuietly(delay);
+                if (!wantRecording) {
+                    break;
+                }
+                if (startEngine()) {
+                    delay = 5000;
+                } else {
+                    delay = Math.min(delay * 2, 60000);
+                }
+            }
+            waiting = false;
+        }, "pavise-supervisor");
+        supervisor.start();
+    }
+
+    private boolean engineRunning() {
+        try {
+            JSONObject st = new JSONObject(NativeBridge.nativeStatus());
+            return st.optBoolean("running", false);
+        } catch (Throwable t) {
+            return isRunning;
+        }
+    }
+
+    private static void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+        }
     }
 
     // ------------------------------------------------------- SAF migration
@@ -427,6 +558,8 @@ public class DashcamService extends Service {
                 }
             }
             if (watchingThermals && isRunning && Thermal.tooHot(Thermal.status(this))) {
+                // Retrying into an overheated phone would just make it hotter.
+                wantRecording = false;
                 stopRecording();
             }
         }, "pavise-thermal");
@@ -444,6 +577,7 @@ public class DashcamService extends Service {
     // ------------------------------------------------------------- teardown
 
     private void stopRecording() {
+        waiting = false;
         migrating = false;
         stopThermalWatch();
         if (impact != null) {
@@ -495,6 +629,8 @@ public class DashcamService extends Service {
 
     @Override
     public void onDestroy() {
+        wantRecording = false;
+        waiting = false;
         if (isRunning) {
             try {
                 NativeBridge.nativeStop();

@@ -135,6 +135,26 @@ say "let the loop close a batch (batch is 60 s; the engine may spend up to ~32 s
 sleep 90
 adb shell ls -l "$DIR" 2>/dev/null || adb shell su 0 ls -l "$DIR" 2>/dev/null || echo "  (shell cannot list $DIR)"
 
+say "the supervisor must bring a stopped engine back"
+# A dashcam that dies when another app borrows the camera is not a dashcam. Kill the engine
+# behind the service's back (the hook leaves the user's intent intact) and require recovery.
+adb shell am start-foreground-service -n "$PKG/.DashcamService" \
+  -a com.pavise.dashcam.KILL_ENGINE >/dev/null 2>&1 || \
+  adb shell am startservice -n "$PKG/.DashcamService" \
+    -a com.pavise.dashcam.KILL_ENGINE >/dev/null 2>&1 || true
+RESUMED=0
+for _ in $(seq 1 20); do
+  sleep 2
+  if adb logcat -d -s Pavise 2>/dev/null | grep -q "recording resumed"; then RESUMED=1; break; fi
+done
+if [ "$RESUMED" = "1" ]; then
+  echo "PASS: the supervisor restarted the engine after it was stopped"
+else
+  echo "FAIL: the engine stayed dead after it was stopped behind the service's back"
+  RESUME_FAIL=1
+fi
+adb logcat -d -s Pavise 2>/dev/null | grep -oE "(engine is not running.*|recording resumed.*)" | tail -3
+
 say "press Stop recording"
 tap_label "Stop recording" "closed PAVISE_" || echo "  (no stop confirmed)"
 sleep 5
@@ -201,6 +221,7 @@ echo "mp4 files visible to shell: ${COUNT:-unknown}, directory size: ${SIZE:-unk
 
 FAIL=0
 if [ "${PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
+if [ "${RESUME_FAIL:-0}" = "1" ]; then FAIL=1; fi
 # The live preview is a separate engine; if it never starts, the user sees two black
 # rectangles, which is one of the things that made the app look broken on a phone.
 PREVIEW=$(cat pavise-*.txt 2>/dev/null | grep -c "engine start.*preview=true" || true)

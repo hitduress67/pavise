@@ -651,6 +651,12 @@ impl Recorder {
             // One mic per device: with two pipelines only the rear one captures
             // audio, otherwise the second AAudio open fails (or doubles the sound).
             let want_audio = cfg.audio && tag != "front";
+            if cfg.audio && !want_audio {
+                // Say it out loud: a file with no audio track looks like a bug otherwise.
+                log::info(
+                    "front camera: video only — one microphone, and the rear file carries the sound",
+                );
+            }
             handles.push(std::thread::spawn(move || {
                 let r = unsafe {
                     run_camera(&cfg, &id, tag, &dir, &stop, &stats, &preview, want_audio)
