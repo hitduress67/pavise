@@ -245,6 +245,32 @@ if [ "${COUNT:-0}" -ge 1 ] && [ "${SIZE:-0}" -lt 20 ]; then
   FAIL=1
 fi
 
+say "the on-screen preview path (used when a phone shows a blank preview)"
+# Same engine, frames painted into an ImageView instead of a camera surface. This is the path a
+# device gets automatically when the hardware surface measures flat, so it has to be verified on
+# its own rather than assumed to work.
+adb shell am force-stop "$PKG"
+adb logcat -c
+adb shell am start -W -n "$PKG/.MainActivity" --ez software_preview true >/dev/null
+SOFT_PIXELS=""
+for _ in $(seq 1 12); do
+  sleep 2
+  SOFT_PIXELS=$(adb logcat -d -s Pavise 2>/dev/null | grep -o "preview pixels: .*" | tail -1)
+  if printf '%s' "$SOFT_PIXELS" | grep -q "camera image present"; then break; fi
+done
+echo "on-screen preview:   ${SOFT_PIXELS:-none reported}"
+adb logcat -d 2>/dev/null | grep -o "preview: on-screen path.*" | tail -1
+SPVAR=$(printf '%s' "$SOFT_PIXELS" | sed -n 's/.*variance=\([0-9.]*\).*/\1/p')
+if [ -z "${SPVAR:-}" ]; then
+  echo "FAIL: the on-screen preview path reported nothing"
+  FAIL=1
+elif awk "BEGIN{exit !($SPVAR > 25)}"; then
+  echo "PASS: the on-screen preview path shows a picture (variance $SPVAR)"
+else
+  echo "FAIL: the on-screen preview path is flat too (variance $SPVAR)"
+  FAIL=1
+fi
+
 if [ "$FAIL" -ne 0 ]; then
   say "diagnosis"
   grep -hE "Force finishing|ANR in|has died|Killing|crash" logcat-*.txt 2>/dev/null | head -20

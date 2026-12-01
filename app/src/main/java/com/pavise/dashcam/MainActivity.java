@@ -15,6 +15,7 @@ import android.graphics.Bitmap;
 import android.graphics.SurfaceTexture;
 import android.view.TextureView;
 import android.view.View;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -44,6 +45,11 @@ public class MainActivity extends Activity {
     private TextureView previewBack, previewFront;
     /** Wrappers: a TextureView cannot carry a background, so the placeholder colour lives here. */
     private View previewBackBox, previewFrontBox;
+    /** Bitmap-painted preview for devices where the camera's own surface shows nothing. */
+    private ImageView softBack, softFront;
+    private SoftPreview softPreview;
+    private Bitmap lastSoftBitmap;
+    private boolean useSoftPreview;
     /** Kept so the NativeBridge reference can be handed back when the view goes away. */
     private Surface backSurface, frontSurface;
     private boolean lastRunning;
@@ -64,6 +70,10 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         initLogging();
         prefs = getSharedPreferences(Storage.PREFS, MODE_PRIVATE);
+        // Test hook: lets CI drive the on-screen preview path without tapping through Settings.
+        if (getIntent() != null && getIntent().getBooleanExtra("software_preview", false)) {
+            useSoftPreview = true;
+        }
         IconSwitcher.heal(this);
         setContentView(build());
         Setup.request(this, prefs.getBoolean("audio", true));
@@ -291,12 +301,20 @@ public class MainActivity extends Activity {
         box.addView(v, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+        ImageView soft = new ImageView(this);
+        soft.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        soft.setVisibility(View.GONE);
+        box.addView(soft, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
         if (slot == 0) {
             previewBack = v;
             previewBackBox = box;
+            softBack = soft;
         } else {
             previewFront = v;
             previewFrontBox = box;
+            softFront = soft;
         }
         return box;
     }
@@ -358,6 +376,24 @@ public class MainActivity extends Activity {
             if (flat) {
                 flatSamples++;
                 if (flatSamples >= 3) {
+                    if (!useSoftPreview
+                            && "auto".equals(prefs.getString("preview_mode", "auto"))) {
+                        // The camera works, the surface does not reach the screen. Paint the
+                        // frames instead of waiting for a fix the user cannot make.
+                        useSoftPreview = true;
+                        try {
+                            PaviseLog.note("preview pixels: " + report
+                                    + " — switching to the on-screen path");
+                        } catch (Throwable ignored) {
+                        }
+                        previewError = "";
+                        new Thread(() -> {
+                            stopPreviewEngine();
+                            ui.postDelayed(MainActivity.this::startPreviewEngine, 400);
+                        }, "pavise-preview-switch").start();
+                        render();
+                        return;
+                    }
                     previewError = "the preview engine is running but the view is blank";
                     try {
                         PaviseLog.note("preview pixels: " + report + " (after " + flatSamples
@@ -385,19 +421,26 @@ public class MainActivity extends Activity {
 
     /** Mean and variance of what the preview view is actually showing, or null if unreadable. */
     private String previewPixelReport() {
-        TextureView v = surfaceReady(previewBack) ? previewBack
-                : surfaceReady(previewFront) ? previewFront : null;
-        if (v == null) {
-            return null;
-        }
-        Bitmap b;
-        try {
-            b = v.getBitmap(160, 90);
-        } catch (Throwable t) {
-            return "unreadable (" + t.getClass().getSimpleName() + ")";
-        }
-        if (b == null) {
-            return "unreadable (no bitmap)";
+        Bitmap b = null;
+        if (useSoftPreview || softPreview != null) {
+            b = lastSoftBitmap;
+            if (b == null || b.isRecycled()) {
+                return null;
+            }
+        } else {
+            TextureView v = surfaceReady(previewBack) ? previewBack
+                    : surfaceReady(previewFront) ? previewFront : null;
+            if (v == null) {
+                return null;
+            }
+            try {
+                b = v.getBitmap(160, 90);
+            } catch (Throwable t) {
+                return "unreadable (" + t.getClass().getSimpleName() + ")";
+            }
+            if (b == null) {
+                return "unreadable (no bitmap)";
+            }
         }
         double sum = 0, sum2 = 0;
         int n = 0;
@@ -434,14 +477,19 @@ public class MainActivity extends Activity {
         if (previewOn || startRequested || DashcamService.isRunning || !resumed || !hasCamera()) {
             return;
         }
+        boolean soft = useSoftPreview || "software".equals(prefs.getString("preview_mode", "auto"));
         // Opening a camera with no surface to draw on fails and then sits behind the
         // throttle for four seconds of black rectangles. Wait for the view to exist.
-        if (!surfaceReady(previewBack) && !surfaceReady(previewFront)) {
+        if (!soft && !surfaceReady(previewBack) && !surfaceReady(previewFront)) {
             return;
         }
         long now = System.currentTimeMillis();
         if (now - lastPreviewAttempt < 4000) return;   // don't hammer the camera
         lastPreviewAttempt = now;
+        if (soft) {
+            startSoftPreviewEngine();
+            return;
+        }
         try {
             JSONObject cfg = new JSONObject();
             cfg.put("mode", prefs.getString("mode", "back"));
@@ -462,9 +510,84 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * Preview through an ImageReader and an ImageView.
+     *
+     * Same native engine, different destination: instead of a camera surface that this device
+     * may refuse to display, frames land in a reader that Java turns into a bitmap. Costs CPU,
+     * so it is the fallback — but a fallback that is actually visible.
+     */
+    private void startSoftPreviewEngine() {
+        int slot = "front".equals(prefs.getString("mode", "back")) ? 1 : 0;
+        final ImageView target = slot == 0 ? softBack : softFront;
+        if (target == null) {
+            previewError = "preview: the view is missing";
+            render();
+            return;
+        }
+        releaseSoftPreview();
+        SoftPreview sp = new SoftPreview(1280, 720, new SoftPreview.Sink() {
+            @Override
+            public void onFrame(final Bitmap b) {
+                lastSoftBitmap = b;
+                ui.post(() -> {
+                    target.setImageBitmap(b);
+                    if (target.getVisibility() != View.VISIBLE) {
+                        target.setVisibility(View.VISIBLE);
+                    }
+                });
+            }
+
+            @Override
+            public void onGap(String why) {
+                android.util.Log.w("Pavise", "on-screen preview gap: " + why);
+            }
+        });
+        softPreview = sp;
+        attachPreview(slot, sp.surface());
+        try {
+            JSONObject cfg = new JSONObject();
+            cfg.put("mode", prefs.getString("mode", "back"));
+            cfg.put("lens", prefs.getString("lens", "normal"));
+            cfg.put("preview_only", true);
+            cfg.put("width", 1280);
+            cfg.put("height", 720);
+            cfg.put("bitrate", 8_000_000);
+            cfg.put("fps", 30);
+            JSONObject r = new JSONObject(NativeBridge.nativeStartPreview(cfg.toString()));
+            previewOn = r.optBoolean("ok", false);
+            previewError = previewOn ? "" : r.optString("error", "preview failed");
+        } catch (Throwable t) {
+            previewOn = false;
+            previewError = "preview: " + t;
+        }
+        try {
+            PaviseLog.note("preview: on-screen path (ImageReader " + sp.width() + "x"
+                    + sp.height() + "), engine ok=" + previewOn);
+        } catch (Throwable ignored) {
+        }
+        schedulePreviewPixelCheck();
+        render();
+    }
+
+    private void releaseSoftPreview() {
+        if (softPreview != null) {
+            try {
+                softPreview.release();
+            } catch (Throwable ignored) {
+            }
+            softPreview = null;
+        }
+        lastSoftBitmap = null;
+    }
+
     private void stopPreviewEngine() {
-        if (!previewOn) return;
+        if (!previewOn) {
+            releaseSoftPreview();
+            return;
+        }
         previewOn = false;
+        releaseSoftPreview();
         // Joining the engine's threads can take as long as closing the camera does. On the
         // UI thread that is an input-dispatch timeout waiting to happen, so hand it off.
         final Thread t = new Thread(() -> {

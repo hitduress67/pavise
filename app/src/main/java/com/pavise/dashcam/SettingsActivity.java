@@ -135,6 +135,23 @@ public class SettingsActivity extends Activity {
         rec.addView(powerHint);
         this.powerHint = powerHint;
 
+        TextView previewLabel = Ui.fieldLabel(this, "Live preview");
+        previewLabel.setPadding(0, Ui.dp(this, 16), 0, 0);
+        rec.addView(previewLabel);
+        int previewIdx = "software".equals(prefs.getString("preview_mode", "auto")) ? 1 : 0;
+        Ui.Segmented segPreview = new Ui.Segmented(this,
+                new String[]{"Automatic", "On-screen"}, previewIdx, i -> {
+                    prefs.edit().putString("preview_mode", i == 1 ? "software" : "auto").apply();
+                    render();
+                });
+        addTop(rec, segPreview, 8);
+        TextView previewHint = Ui.text(this,
+                "Automatic uses the camera's own surface. If your phone shows a blank preview, "
+                        + "On-screen paints the frames instead — it always shows, but uses more CPU.",
+                10f, Ui.DIM);
+        previewHint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        rec.addView(previewHint);
+
         autoDeleteBtn = Ui.button(this, "", Ui.TEXT);
         autoDeleteBtn.setOnClickListener(v -> editMaxAge());
         addTop(rec, labelled("Auto-delete after", autoDeleteBtn), 10);
@@ -437,7 +454,7 @@ public class SettingsActivity extends Activity {
         try {
             return NativeBridge.nativeVersion();
         } catch (Throwable t) {
-            return "0.11.0";
+            return "0.12.0";
         }
     }
 
