@@ -120,21 +120,27 @@ dump_logcat stopped
 adb shell ls -l "$DIR" 2>/dev/null || adb shell su 0 ls -l "$DIR" 2>/dev/null || true
 
 say "pull a clip and look at what is actually in it"
-NEW=$(adb shell ls -t "$DIR"/*.mp4 2>/dev/null | head -1 | tr -d '\r' || true)
+# The recordings live in app-private storage, which the shell user cannot read on API 30+.
+# `adb root` works on the google_apis system images; without it this check is skipped
+# rather than silently passing.
+adb root >/dev/null 2>&1 && sleep 3
+NEW=$(adb shell "ls -t $DIR/*.mp4 2>/dev/null | head -1" 2>/dev/null | tr -d '\r' || true)
+CLIP_OK=0
 if [ -n "${NEW:-}" ] && adb pull "$NEW" clip.mp4 >/dev/null 2>&1; then
+  CLIP_OK=1
   if command -v ffprobe >/dev/null 2>&1; then
     STREAMS=$(ffprobe -v error -show_entries stream=codec_type -of csv=p=0 clip.mp4 2>/dev/null | tr '\n' '+' || true)
     echo "clip streams:        ${STREAMS:-unknown}"
   fi
   if command -v ffmpeg >/dev/null 2>&1; then
-    # A dark rectangle is not a recording. Sample the first frames and report brightness:
-    # a black scene sits near 16, the emulator's virtual scene is far above that.
+    # A dark rectangle is not a recording: a black scene sits near luma 16, real footage
+    # is far above it and varies frame to frame.
     LUMA=$(ffmpeg -v info -i clip.mp4 -vf "fps=2,signalstats,metadata=print" -frames:v 4 -f null - 2>&1 \
       | grep -o "YAVG=[0-9.]*" | tr '\n' ' ' || true)
     echo "clip brightness:     ${LUMA:-unknown}"
   fi
 else
-  echo "clip: none could be pulled"
+  echo "clip: could not be pulled (adb root unavailable) — skipping content check"
 fi
 
 say "assertions"

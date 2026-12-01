@@ -3,6 +3,39 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.10.1 — the live preview actually shows the camera
+
+Found by looking at a screenshot instead of trusting a log line: the app said the preview
+engine had started, and the rectangle was a flat fill of the background colour.
+
+**Fixed**
+
+- **The preview now has a real second output.** A capture session whose only output is a
+  SurfaceView does not configure on every HAL — the emulator closes it before it is ready —
+  and the user gets a black rectangle with nothing in any log. The preview engine adds a
+  small YUV `AImageReader`, drops its frames on arrival, and logs
+  `preview: N frames delivered` every five seconds. That counter is the only honest way to
+  say the preview is alive; it reads 150+ after a few seconds.
+- **Configure failures are visible.** A session that closes before it is ever ready now logs
+  `configure failed` instead of looking like a healthy session producing no frames, and a
+  rejected preview target is reported rather than silently dropped.
+- **The preview surface is aligned to a supported size** (`ANativeWindow_setBuffersGeometry`
+  after asking the camera what it advertises).
+- **Regression, fixed: recording produced no segments.** `stats.frames` was incremented
+  inside the write path, so the frame probe — which runs with segment writing disabled —
+  always saw zero frames. It then declared working pipelines dead, tore them down and spent
+  32 s retrying sizes and templates. Frames are now counted on arrival, and the first
+  candidate is accepted in about a second (`frames flowing at 1280x720 with TEMPLATE_RECORD`).
+- **The microphone is opened with a fallback chain**: CAMCORDER with a deep buffer, then
+  CAMCORDER alone, then VOICE_RECOGNITION, logging the AAudio error for each failure. A
+  device that refuses one setting no longer records silent video.
+
+**Testing**
+
+- The emulator job now asserts the audio track (from the muxer's own track count), reports
+  preview frames, and pulls the newest clip with `adb root` to print its streams and frame
+  brightness — so a black recording cannot pass as a success.
+
 ## 0.10.0 — the app explains itself
 
 Everything here came from using it on a phone, which is the only place some of these
