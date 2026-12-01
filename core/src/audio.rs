@@ -173,4 +173,19 @@ mod tests {
         assert_eq!(got.len(), FANOUT_CAPACITY_BYTES);
         assert!(f.dropped() > 0, "loss must be counted, not hidden");
     }
+
+    #[test]
+    fn empty_fanout_reads_empty_with_zero_frame() {
+        // The audio-priming check keys on real AAC packets, not on the
+        // fan-out having been read: an empty fan-out must read as "nothing
+        // yet" (frame 0), never as a successful priming sample. A capture
+        // thread whose mic never started leaves the fan-out exactly like
+        // this for the whole run.
+        let f = AudioFanout::new();
+        let mut c = 0u64;
+        let (pcm, frame) = f.read_with_frame(&mut c);
+        assert!(pcm.is_empty());
+        assert_eq!(frame, 0);
+        assert_eq!(c, 0);
+    }
 }

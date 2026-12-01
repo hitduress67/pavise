@@ -474,6 +474,9 @@ struct MicCapture {
     stream: *mut AAudioStream,
     frames: i64,
     pcm: Vec<u8>,
+    /// Set once the first AAudio read error has been logged, so a dead
+    /// stream logs once instead of once per 2 ms spin.
+    read_err_logged: bool,
 }
 
 impl MicCapture {
@@ -534,11 +537,28 @@ impl MicCapture {
             log::warn("microphone unavailable — recording video only");
             return None;
         }
+        // The stream is opened stopped: without requestStart it delivers no
+        // samples at all (AAudioStream_read returns INVALID_STATE), and the
+        // capture thread spins forever pushing nothing. The split of AudioIn
+        // into MicCapture dropped this call, which is why dual audio shipped
+        // a mic that never started. A start failure is audio-fatal, not
+        // retryable here — close the stream and record video-only.
+        let started = AAudioStream_requestStart(stream);
+        if started != 0 {
+            log::warn(&format!(
+                "microphone opened but could not start: AAudio error {} — recording video only",
+                started
+            ));
+            AAudioStream_close(stream);
+            return None;
+        }
+        log::info("microphone started: 44100 Hz mono");
 
         Some(MicCapture {
             stream,
             frames: 0,
             pcm: vec![0u8; 4096 * AUDIO_CHANNELS as usize * 2],
+            read_err_logged: false,
         })
     }
 
@@ -552,6 +572,13 @@ impl MicCapture {
             AUDIO_FRAMES_PER_READ,
             0,
         );
+        if n < 0 && !self.read_err_logged {
+            self.read_err_logged = true;
+            log::warn(&format!(
+                "microphone read error {} (AAudio) — no PCM will flow until the stream is restarted",
+                n
+            ));
+        }
         if n > 0 {
             self.frames += n as i64;
         }
@@ -578,6 +605,10 @@ struct AacEncoder {
     /// Fan-out bytes already logged as dropped, so a slow consumer logs
     /// once per drop batch instead of once per read.
     dropped_seen: u64,
+    /// Input frames actually queued into the encoder (priming proof #1).
+    fed_frames: u64,
+    /// Finished AAC packets dequeued (priming proof #2: real audio out).
+    out_packets: u64,
 }
 
 impl AacEncoder {
@@ -613,11 +644,21 @@ impl AacEncoder {
             AMediaCodec_delete(codec);
             return Err("AAC encoder start failed".into());
         }
-        Ok(AacEncoder { codec, fmt: std::ptr::null_mut(), dropped_seen: 0 })
+        Ok(AacEncoder { codec, fmt: std::ptr::null_mut(), dropped_seen: 0, fed_frames: 0, out_packets: 0 })
     }
 
     fn fmt(&self) -> *mut AMediaFormat {
         self.fmt
+    }
+
+    /// PCM frames queued into the encoder so far.
+    fn fed_frames(&self) -> u64 {
+        self.fed_frames
+    }
+
+    /// Finished (non-CSD) AAC packets produced so far.
+    fn out_packets(&self) -> u64 {
+        self.out_packets
     }
 
     /// Encode `pcm` (mono s16) in 1024-frame chunks. `start_frame` is the
@@ -635,6 +676,7 @@ impl AacEncoder {
                 let buf = AMediaCodec_getInputBuffer(self.codec, idx as usize, &mut cap);
                 if !buf.is_null() && cap >= part.len() {
                     std::ptr::copy_nonoverlapping(part.as_ptr(), buf, part.len());
+                    self.fed_frames += (part.len() / frame_bytes) as u64;
                     AMediaCodec_queueInputBuffer(
                         self.codec, idx as usize, 0, part.len(), pts as u64, 0);
                 } else if !buf.is_null() {
@@ -656,6 +698,7 @@ impl AacEncoder {
                 let is_csd =
                     (info.flags as i32) & (AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG as i32) != 0;
                 if !is_csd && info.size > 0 {
+                    self.out_packets += 1;
                     if let Some(s) = seg.as_mut() {
                         let mut olen: usize = 0;
                         let p = AMediaCodec_getOutputBuffer(self.codec, idx, &mut olen);
@@ -784,17 +827,29 @@ impl Recorder {
             let stats_c = stats.clone();
             capture_handle = Some(std::thread::spawn(move || {
                 let Some(mut cap) = (unsafe { MicCapture::open() }) else {
+                    log::warn("dual audio: capture thread stopping — microphone unavailable");
                     stats_c.set_error("microphone unavailable".to_string());
                     return;
                 };
+                let mut first_push_logged = false;
                 while !stop_c.load(Ordering::Acquire) {
                     let n = unsafe { cap.read_once() };
                     if n > 0 {
                         let bytes = n as usize * AUDIO_CHANNELS as usize * 2;
                         fanout.push(&cap.pcm[..bytes]);
+                        if !first_push_logged {
+                            first_push_logged = true;
+                            log::info(&format!(
+                                "dual audio: mic streaming — first {} frames pushed to fan-out",
+                                n
+                            ));
+                        }
                     } else {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
+                }
+                if cap.frames == 0 {
+                    log::warn("dual audio: capture thread stopping — mic delivered 0 frames this run");
                 }
                 unsafe { cap.close() };
             }));
@@ -1650,20 +1705,40 @@ unsafe fn run_camera(
     // list at start(), so a segment opened before the audio format is known stays
     // video-only for its whole length — which is exactly what happened when the mic was
     // pumped on the same tight loop as the video: the ordering hid the race.
+    // Priming succeeds only when the encoder has actually emitted an AAC packet.
+    // "Format ready" alone proved nothing: the encoder reports its format from its
+    // configuration with zero input frames, so both cameras logged "audio format
+    // ready" on a run where the mic never started and no audio was ever recorded.
     if let Some(e) = enc.as_mut() {
         let mut scratch: Option<Seg> = None;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
-        while e.fmt().is_null() && std::time::Instant::now() < deadline {
+        while e.out_packets() == 0 && std::time::Instant::now() < deadline {
             feed_encoder(e, &mut mic, &fanout, &mut fanout_cursor, &mut scratch);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        if e.fmt().is_null() {
+        if e.out_packets() > 0 {
+            log::info(&format!(
+                "{} camera: audio primed — {} PCM frames encoded, {} AAC packets out, format {}",
+                tag,
+                e.fed_frames(),
+                e.out_packets(),
+                if e.fmt().is_null() { "pending" } else { "ready" }
+            ));
+        } else if e.fed_frames() > 0 {
             log::warn(&format!(
-                "{} camera: audio encoder reported no format, first segment will be video-only",
+                "{} camera: audio priming FAILED — {} PCM frames fed but no AAC packet out in 800ms; segments will carry a silent audio track",
+                tag, e.fed_frames()
+            ));
+        } else if e.fmt().is_null() {
+            log::warn(&format!(
+                "{} camera: audio priming FAILED — no PCM reached the encoder in 800ms (mic silent or capture thread dead); first segment will be video-only",
                 tag
             ));
         } else {
-            log::info(&format!("{} camera: audio format ready, segments will carry sound", tag));
+            log::warn(&format!(
+                "{} camera: audio priming FAILED — format ready but no PCM reached the encoder in 800ms; segments will carry a silent audio track",
+                tag
+            ));
         }
     }
     // Rendezvous: neither thread opens its first segment until both
@@ -1703,9 +1778,14 @@ unsafe fn run_camera(
 
             // A camera that never delivers a frame is indistinguishable from a slow
             // one in the status JSON; say so out loud once.
+            // `seg` is None until the first encoded frame opens a segment. (The old
+            // check read the closed-segment counter, which stays 0 until the first
+            // 60 s segment closes — so it cried wolf on every healthy run at 15 s,
+            // and its "frames are not reaching the encoder" line was not evidence
+            // of anything.)
             if !stall_logged
                 && recording_started.elapsed().as_secs() >= 15
-                && stats.segments.load(Ordering::Relaxed) == 0
+                && seg.is_none()
             {
                 stall_logged = true;
                 log::warn(&format!(
