@@ -8,6 +8,30 @@
 #
 # Diagnostics are written to files the workflow uploads: when the app is simply "gone"
 # by the time the tap lands, its logcat is the only way to explain why.
+#
+# Hardening (Dec 2026, after John's S23 FE device tests): CI used to pass while the
+# phone failed, because the checks only proved a stream *exists*, never that it
+# carries anything. Four gaps are closed here:
+#  1. Audio: a segment's audio track is now measured — duration within ~1 s of the
+#     video and a non-zero packet count — for back-only AND both-mode, both files.
+#     A silent audio track (mic never started) used to pass the old stream check.
+#     The workflow still boots the emulator with -no-audio, so until that flag is
+#     removed the workflow must set PAVISE_EMULATOR_NO_AUDIO=1: the log-line gate
+#     below only fires when the AAudio open itself fails, and a mic that opens but
+#     delivers nothing (the -no-audio null backend) would otherwise fail the run
+#     for want of a microphone the emulator was told not to have. Remove the env
+#     var together with -no-audio; on a run with audio it must be a hard check.
+#  2. Timestamp: when the build contains the EGL burn-in path, the log must show
+#     "EGL window surface attached" and must NOT show "timestamp overlay
+#     unavailable", and the stamp region of a pulled frame must contain white
+#     text pixels that change between frames. On builds without the EGL path
+#     (Stage 1 plumbing only) this is a WARN, not a pass.
+#  3. Both-mode: both front and back segments must exist, be non-trivial, carry
+#     video, and no camera may report "capture session closed without ever
+#     delivering a frame".
+#  4. Kill/repair: a segment killed mid-write must survive as a .part orphan or
+#     a recovered MP4, and when the build contains the moov rebuilder the
+#     recovered MP4 must appear and be playable.
 set -uo pipefail
 
 PKG=com.pavise.dashcam
@@ -30,6 +54,75 @@ dump_logcat() {
   echo "  saved logcat-$1.txt ($(wc -l < "logcat-$1.txt" 2>/dev/null || echo 0) lines)"
 }
 
+# ffprobe one clip and print: video_duration audio_duration audio_packets video_packets
+# (durations in seconds, "0" when a stream is absent or has no packets — that is
+# exactly the silent-track case: the muxer still lists an audio stream, but no
+# AAC packet was ever written, so the audio duration is 0 while the video runs
+# the full segment length).
+probe_clip() {   # $1 = local mp4 path
+  ffprobe -v error -count_packets \
+    -show_entries stream=codec_type,duration,nb_read_packets \
+    -of json "$1" 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+v = a = ap = vp = 0.0
+for s in d.get("streams", []):
+    dur = s.get("duration")
+    try: dur = float(dur)
+    except (TypeError, ValueError): dur = 0.0
+    n = s.get("nb_read_packets")
+    try: n = float(n)
+    except (TypeError, ValueError): n = 0.0
+    if s.get("codec_type") == "video": v, vp = dur, n
+    elif s.get("codec_type") == "audio": a, ap = dur, n
+print(f"{v} {a} {int(ap)} {int(vp)}")'
+}
+
+# Assert a pulled clip actually carries sound, not just an audio track.
+# Returns 0 on pass or on a documented skip (no mic on this image); sets
+# AUDIO_FAIL=1 on a real failure.
+check_audio_clip() {   # $1 = local mp4, $2 = label
+  local file="$1" label="$2"
+  if grep -q "microphone unavailable" pavise-*.txt 2>/dev/null; then
+    echo "  WARN: $label — no mic on this emulator, audio duration check skipped (not a pass)"
+    return 0
+  fi
+  if ! [ -s "$file" ]; then
+    echo "FAIL: $label — clip file missing, cannot check audio"
+    AUDIO_FAIL=1; return 1
+  fi
+  if [ "${PAVISE_EMULATOR_NO_AUDIO:-0}" = "1" ]; then
+    echo "  WARN: $label — emulator started with -no-audio, audio duration check skipped (not a pass)"
+    return 0
+  fi
+  read -r VDUR ADUR APACK VPACK <<<"$(probe_clip "$file")"
+  echo "  $label: video ${VDUR}s, audio ${ADUR}s, audio packets ${APACK}, video packets ${VPACK}"
+  if [ "${APACK:-0}" -eq 0 ]; then
+    echo "FAIL: $label — audio track carries zero packets (mic never started / encoder fed nothing)"
+    AUDIO_FAIL=1; return 1
+  fi
+  if awk "BEGIN{exit !(($VDUR - $ADUR < 1.0) && ($ADUR - $VDUR < 1.0))}"; then
+    echo "PASS: $label — audio duration within 1 s of video"
+  else
+    echo "FAIL: $label — audio duration ${ADUR}s vs video ${VDUR}s (silent or truncated audio track)"
+    AUDIO_FAIL=1; return 1
+  fi
+}
+
+# Does the built APK contain a feature? The .so inside the APK is the artifact
+# under test, so grepping its strings is a reliable, branch-independent probe:
+# main (Stage 1) has neither the EGL burn-in nor the moov rebuilder, so checks
+# gated on them stay WARN-only there and become hard checks on the branches
+# that carry the code. Without this gate the same script would fail on main
+# for a feature that was never implemented there.
+so_has() {   # $1 = string
+  if [ -n "${LIBPAVISE_SO:-}" ] && [ -f "$LIBPAVISE_SO" ]; then
+    strings "$LIBPAVISE_SO" 2>/dev/null | grep -qF "$1"
+  else
+    return 1
+  fi
+}
+
 say "device"
 adb shell getprop ro.build.version.release
 adb shell getprop ro.product.cpu.abi
@@ -43,6 +136,49 @@ for p in android.permission.CAMERA android.permission.RECORD_AUDIO \
          android.permission.POST_NOTIFICATIONS; do
   adb shell pm grant "$PKG" "$p" 2>/dev/null || echo "  (already granted: $p)"
 done
+
+say "extract the native library (feature probe for the EGL/repair gates)"
+LIBPAVISE_SO=""
+if command -v unzip >/dev/null 2>&1; then
+  unzip -p "$APK" lib/x86_64/libpavise.so > /tmp/libpavise.so 2>/dev/null && LIBPAVISE_SO=/tmp/libpavise.so
+fi
+if so_has "EGL window surface attached"; then
+  echo "  this build contains the EGL timestamp burn-in path — stamp checks are hard"
+else
+  echo "  this build has no EGL timestamp path (Stage 1 plumbing only) — stamp checks warn only"
+fi
+if so_has "repaired "; then
+  echo "  this build contains the moov rebuilder — kill test requires a recovered MP4"
+else
+  echo "  this build has no moov rebuilder — kill test requires the orphan to survive, not a repair"
+fi
+
+say "set test preferences: both cameras + timestamp overlay on"
+# The default mode is back-only and the timestamp is off by default, so the
+# unmodified app would never exercise either path in CI — which is how the
+# both-mode back-camera failure and the EGL failure stayed invisible. Write
+# the prefs file directly (adb root works on these images) before the first
+# launch, then verify it landed; a silent fallback to the defaults would
+# re-hide exactly the bugs this run is for.
+adb root >/dev/null 2>&1 && sleep 2
+adb shell am force-stop "$PKG" >/dev/null 2>&1 || true
+adb shell "mkdir -p /data/data/$PKG/shared_prefs"
+adb shell "cat > /data/data/$PKG/shared_prefs/pavise.xml <<'EOF'
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+<string name=\"mode\">both</string>
+<boolean name=\"timestamp_overlay\" value=\"true\" />
+</map>
+EOF"
+APP_UID=$(adb shell stat -c %u /data/data/$PKG 2>/dev/null | tr -d '\r')
+adb shell "chown ${APP_UID}:${APP_UID} /data/data/$PKG/shared_prefs/pavise.xml; chmod 660 /data/data/$PKG/shared_prefs/pavise.xml" 2>/dev/null || true
+PREFS_OK=$(adb shell "grep -c 'name=\"mode\">both' /data/data/$PKG/shared_prefs/pavise.xml" 2>/dev/null | tr -d '\r')
+if [ "${PREFS_OK:-0}" -ge 1 ]; then
+  echo "  prefs written: mode=both, timestamp_overlay=true"
+else
+  echo "FAIL: could not write test preferences — both-mode and timestamp would not be exercised"
+  exit 1
+fi
 
 say "launch"
 adb logcat -c
@@ -214,34 +350,112 @@ adb root >/dev/null 2>&1 && sleep 2
 adb shell "cat /data/data/$PKG/files/start-errors.log 2>/dev/null" | tr -d '\r' || true
 echo "  (empty above means no start failure was recorded)"
 
-say "pull a clip and look at what is actually in it"
+say "pull both clips and look at what is actually in them"
 # The recordings live in app-private storage, which the shell user cannot read on API 30+.
 # `adb root` works on the google_apis system images; without it this check is skipped
 # rather than silently passing.
 adb root >/dev/null 2>&1 && sleep 3
 # Copy through /data/local/tmp: adb pull cannot read app-private storage, but root can
 # copy the file somewhere the shell user is allowed to read.
-NEW=$(adb shell "ls -t $DIR/*.mp4 2>/dev/null | head -1" 2>/dev/null | tr -d '\r' || true)
-CLIP_OK=0
-if [ -n "${NEW:-}" ]; then
-  adb shell "cp '$NEW' /data/local/tmp/clip.mp4 && chmod 644 /data/local/tmp/clip.mp4" \
-    >/dev/null 2>&1 || true
-fi
-if adb pull /data/local/tmp/clip.mp4 clip.mp4 >/dev/null 2>&1 && [ -s clip.mp4 ]; then
-  CLIP_OK=1
-  if command -v ffprobe >/dev/null 2>&1; then
-    STREAMS=$(ffprobe -v error -show_entries stream=codec_type -of csv=p=0 clip.mp4 2>/dev/null | tr '\n' '+' || true)
-    echo "clip streams:        ${STREAMS:-unknown}"
+pull_clip() {   # $1 = device pattern, $2 = local name
+  local src
+  src=$(adb shell "ls -t $DIR/$1 2>/dev/null | head -1" 2>/dev/null | tr -d '\r' || true)
+  if [ -n "${src:-}" ]; then
+    adb shell "cp '$src' /data/local/tmp/$2 && chmod 644 /data/local/tmp/$2" >/dev/null 2>&1 || true
+    adb pull /data/local/tmp/$2 "$2" >/dev/null 2>&1 || true
   fi
-  if command -v ffmpeg >/dev/null 2>&1; then
-    # A dark rectangle is not a recording: a black scene sits near luma 16, real footage
-    # is far above it and varies frame to frame.
-    LUMA=$(ffmpeg -v info -i clip.mp4 -vf "fps=2,signalstats,metadata=print" -frames:v 4 -f null - 2>&1 \
-      | grep -o "YAVG=[0-9.]*" | tr '\n' ' ' || true)
-    echo "clip brightness:     ${LUMA:-unknown}"
+  if [ -s "$2" ]; then echo "  pulled $2 ($(du -h "$2" | cut -f1))"; else echo "  could not pull $2"; fi
+}
+pull_clip "*_back.mp4" clip-back.mp4
+pull_clip "*_front.mp4" clip-front.mp4
+cp clip-back.mp4 clip.mp4 2>/dev/null || true
+if command -v ffprobe >/dev/null 2>&1; then
+  for c in clip-back.mp4 clip-front.mp4; do
+    if [ -s "$c" ]; then
+      STREAMS=$(ffprobe -v error -show_entries stream=codec_type -of csv=p=0 "$c" 2>/dev/null | tr '\n' '+' || true)
+      echo "$c streams: ${STREAMS:-unknown}"
+    fi
+  done
+fi
+# Audio duration, not stream presence: the mic-start bug shipped an audio track
+# with zero packets, which the old "video+audio" grep could not see.
+if command -v ffprobe >/dev/null 2>&1; then
+  check_audio_clip clip-back.mp4 "back clip"
+  if [ -s clip-front.mp4 ]; then
+    # On main the front file is video-only by design (one mic, rear file carries
+    # the sound); on the dual-audio branch it must carry sound too. Only fail
+    # the front clip when the build claims dual audio.
+    if so_has "dual audio: mic streaming"; then
+      check_audio_clip clip-front.mp4 "front clip (dual audio)"
+    else
+      echo "  front clip: video-only by design on this build (Stage 1 dual audio)"
+    fi
   fi
 else
-  echo "clip: could not be pulled — content check skipped (this is not a pass)"
+  echo "  ffprobe missing — audio duration check skipped (not a pass)"
+fi
+if [ -s clip-back.mp4 ] && command -v ffmpeg >/dev/null 2>&1; then
+  # A dark rectangle is not a recording: a black scene sits near luma 16, real footage
+  # is far above it and varies frame to frame.
+  LUMA=$(ffmpeg -v info -i clip-back.mp4 -vf "fps=2,signalstats,metadata=print" -frames:v 4 -f null - 2>&1 \
+    | grep -o "YAVG=[0-9.]*" | tr '\n' ' ' || true)
+  echo "clip brightness:     ${LUMA:-unknown}"
+fi
+
+say "timestamp: is the stamp actually burned into the frames?"
+# The stamp is white text on a dark pill, bottom-left, redrawn once a second.
+# Two independent proofs, both required when the build has the EGL path:
+# the log must say the surface attached (and never say it was unavailable),
+# and the stamp region of a pulled frame must contain white text pixels
+# that change between frames 3 s apart. On a build without the EGL path
+# this is a WARN — the setting is inert there by design.
+if so_has "EGL window surface attached"; then
+  if grep -q "timestamp overlay unavailable" pavise-*.txt 2>/dev/null; then
+    echo "FAIL: the EGL timestamp path reported the overlay unavailable on this device"
+    grep -h "timestamp overlay unavailable" pavise-*.txt | tail -2
+    TIMESTAMP_FAIL=1
+  elif grep -q "EGL window surface attached" pavise-*.txt 2>/dev/null; then
+    echo "  log: EGL window surface attached, no overlay-unavailable lines"
+  else
+    echo "FAIL: timestamp was on but the log shows no EGL surface attach at all"
+    TIMESTAMP_FAIL=1
+  fi
+  if [ -s clip-back.mp4 ] && command -v ffmpeg >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    ffmpeg -v error -ss 10 -i clip-back.mp4 -frames:v 1 \
+      -vf "crop=iw/2:ih/8:0:ih*7/8,format=gray" -f rawvideo -y /tmp/stamp-a.raw 2>/dev/null || true
+    ffmpeg -v error -ss 13 -i clip-back.mp4 -frames:v 1 \
+      -vf "crop=iw/2:ih/8:0:ih*7/8,format=gray" -f rawvideo -y /tmp/stamp-b.raw 2>/dev/null || true
+    STAMP=$(python3 - "$@" <<'PYEOF2'
+import sys
+try:
+    a = open("/tmp/stamp-a.raw", "rb").read()
+    b = open("/tmp/stamp-b.raw", "rb").read()
+except OSError:
+    print("no-frames"); sys.exit(0)
+if not a or len(a) != len(b):
+    print("no-frames"); sys.exit(0)
+white = sum(1 for x in a if x > 200) / len(a)
+diff = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+print(f"white={white:.4f} diff={diff:.2f}")
+PYEOF2
+)
+    echo "  stamp region (bottom-left): ${STAMP:-unknown}"
+    WHITE=$(printf '%s' "$STAMP" | sed -n 's/.*white=\([0-9.]*\).*/\1/p')
+    DIFF=$(printf '%s' "$STAMP" | sed -n 's/.*diff=\([0-9.]*\).*/\1/p')
+    if [ -z "${WHITE:-}" ] || [ "$STAMP" = "no-frames" ]; then
+      echo "FAIL: could not extract timestamp-region frames from the back clip"
+      TIMESTAMP_FAIL=1
+    elif awk "BEGIN{exit !($WHITE > 0.002 && $DIFF > 0.5)}"; then
+      echo "PASS: stamp region has white text pixels that change between frames"
+    else
+      echo "FAIL: stamp region shows no white text that changes (white=$WHITE diff=$DIFF) — the timestamp is not burned in"
+      TIMESTAMP_FAIL=1
+    fi
+  else
+    echo "  frame check skipped (no back clip / ffmpeg / python3) — log check above is the gate"
+  fi
+else
+  echo "  WARN: this build has no EGL timestamp path — stamp visibility cannot be verified here"
 fi
 
 say "assertions"
@@ -266,8 +480,9 @@ echo "mp4 files visible to shell: ${COUNT:-unknown}, directory size: ${SIZE:-unk
 FAIL=0
 if [ "${PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${RESUME_FAIL:-0}" = "1" ]; then FAIL=1; fi
-if [ "${LISTING_FAIL:-0}" = "1" ]; then FAIL=1; fi
-if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
+# NOTE: LISTING_FAIL / ABOUT_FAIL are folded in at the end of the script, not
+# here — the recordings-list and About sections run after this block, so
+# folding them here could never fire and the checks silently never failed.
 # The live preview is a separate engine; if it never starts, the user sees two black
 # rectangles, which is one of the things that made the app look broken on a phone.
 PREVIEW=$(cat pavise-*.txt 2>/dev/null | grep -c "engine start.*preview=true" || true)
@@ -288,6 +503,35 @@ if [ "${STARTED:-0}" -lt 1 ]; then
   echo "FAIL: no recording engine started — see logcat-recording.txt / pavise-recording.txt"
   FAIL=1
 fi
+# Both-mode: the run was configured mode=both, so BOTH cameras must have
+# produced segments. John's S23 FE ran Both and only the front file saved —
+# the back session closed without a frame — while CI passed, because nothing
+# ever asked for the back file.
+BACK_SEGS=$(cat pavise-*.txt 2>/dev/null | grep -c "segment open: .*_back.mp4" || true)
+FRONT_SEGS=$(cat pavise-*.txt 2>/dev/null | grep -c "segment open: .*_front.mp4" || true)
+echo "segments opened:     back=${BACK_SEGS:-0} front=${FRONT_SEGS:-0} (mode=both expects both >= 1)"
+if [ "${BACK_SEGS:-0}" -lt 1 ]; then
+  echo "FAIL: no back-camera segment opened in both-mode"
+  FAIL=1
+fi
+if [ "${FRONT_SEGS:-0}" -lt 1 ]; then
+  echo "FAIL: no front-camera segment opened in both-mode"
+  FAIL=1
+fi
+if grep -q "capture session closed without ever delivering a frame" pavise-*.txt 2>/dev/null; then
+  echo "FAIL: a camera session closed without ever delivering a frame"
+  grep -h "capture session closed without ever delivering a frame" pavise-*.txt | tail -2
+  FAIL=1
+fi
+BACK_FILES=$(adb shell "ls $DIR/*_back.mp4 2>/dev/null" | wc -l | tr -d ' \r')
+FRONT_FILES=$(adb shell "ls $DIR/*_front.mp4 2>/dev/null" | wc -l | tr -d ' \r')
+echo "mp4 files on device: back=${BACK_FILES:-0} front=${FRONT_FILES:-0}"
+if [ "${BACK_FILES:-0}" -lt 1 ] || [ "${FRONT_FILES:-0}" -lt 1 ]; then
+  echo "FAIL: both-mode did not leave both a back and a front file on the device"
+  FAIL=1
+fi
+if [ "${AUDIO_FAIL:-0}" = "1" ]; then FAIL=1; fi
+if [ "${TIMESTAMP_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${CLOSED:-0}" -lt 1 ]; then
   echo "FAIL: no segment was finalised — camera or encoder produced no frames"
   FAIL=1
@@ -297,6 +541,8 @@ fi
 if ! echo "$TRACKS" | grep -q "video+audio"; then
   if grep -q "microphone unavailable" pavise-*.txt 2>/dev/null; then
     echo "WARN: no mic on this emulator — audio track not expected"
+  elif [ "${PAVISE_EMULATOR_NO_AUDIO:-0}" = "1" ]; then
+    echo "WARN: emulator started with -no-audio — audio track not expected"
   else
     echo "FAIL: segments were written without an audio track"
     FAIL=1
@@ -316,6 +562,78 @@ if [ "${COUNT:-0}" -ge 1 ] && [ "${SIZE:-0}" -lt 20 ]; then
   echo "FAIL: recordings are suspiciously small — the encoder wrote no frames"
   FAIL=1
 fi
+
+say "kill test: a segment killed mid-write must survive"
+# John's S23 FE: force-stop mid-clip and the footage disappeared — no
+# recovered file, recovered_parts 0. On main the orphan is only stashed
+# (age-gated 6 h) and never repaired, so the unconditional requirement here
+# is survival: the killed segment must still exist somewhere (a .part orphan
+# in the folder or in Recovered/, or a recovered MP4). When the build
+# contains the moov rebuilder, the recovered MP4 itself is required and
+# must be playable — that is the check that would have caught the device
+# failure.
+adb shell am force-stop "$PKG" >/dev/null 2>&1
+adb logcat -c
+adb shell am start -W -n "$PKG/.MainActivity" --ez autostart true >/dev/null 2>&1
+KILL_STARTED=0
+for _ in $(seq 1 12); do
+  sleep 2
+  if adb logcat -d -s Pavise:V 2>/dev/null | grep -q "engine start.*preview=false"; then KILL_STARTED=1; break; fi
+done
+if [ "$KILL_STARTED" != "1" ]; then
+  echo "FAIL: could not restart recording for the kill test"
+  KILL_FAIL=1
+else
+  sleep 20
+  adb root >/dev/null 2>&1 && sleep 2
+  PARTS_BEFORE=$(adb shell "ls $DIR/*.part 2>/dev/null" | wc -l | tr -d ' \r')
+  echo "  live .part files before the kill: ${PARTS_BEFORE:-0}"
+  if [ "${PARTS_BEFORE:-0}" -lt 1 ]; then
+    echo "FAIL: no live .part segment to kill (recording did not reach the encoder)"
+    KILL_FAIL=1
+  else
+    adb shell am force-stop "$PKG" >/dev/null 2>&1
+    sleep 3
+    adb logcat -c
+    adb shell am start -W -n "$PKG/.MainActivity" --ez autostart true >/dev/null 2>&1
+    sleep 15
+    dump_logcat killtest
+    ORPHANS=$(adb shell "ls $DIR/*.part $DIR/Recovered/*.part 2>/dev/null" | wc -l | tr -d ' \r')
+    RECOVERED=$(adb shell "ls $DIR/*_recovered.mp4 2>/dev/null" | wc -l | tr -d ' \r')
+    echo "  after kill + relaunch: orphan .part files=${ORPHANS:-0}, recovered mp4s=${RECOVERED:-0}"
+    if [ "${ORPHANS:-0}" -eq 0 ] && [ "${RECOVERED:-0}" -eq 0 ]; then
+      echo "FAIL: the killed segment vanished entirely — no orphan .part and no recovered file"
+      KILL_FAIL=1
+    fi
+    if so_has "repaired "; then
+      if [ "${RECOVERED:-0}" -lt 1 ]; then
+        echo "FAIL: moov rebuilder is in this build but no *_recovered.mp4 appeared after the kill"
+        KILL_FAIL=1
+      else
+        pull_clip "*_recovered.mp4" clip-recovered.mp4
+        if [ -s clip-recovered.mp4 ] && command -v ffprobe >/dev/null 2>&1; then
+          REC_STREAMS=$(ffprobe -v error -show_entries stream=codec_type -of csv=p=0 clip-recovered.mp4 2>/dev/null | tr '\n' '+' || true)
+          echo "  recovered clip streams: ${REC_STREAMS:-unknown}"
+          if ! printf '%s' "$REC_STREAMS" | grep -q "video"; then
+            echo "FAIL: recovered MP4 has no video stream — the repair produced an unplayable file"
+            KILL_FAIL=1
+          fi
+        else
+          echo "FAIL: recovered MP4 could not be pulled for a playability check"
+          KILL_FAIL=1
+        fi
+      fi
+      if ! grep -q "recovered part stashed\|repaired " pavise-killtest.txt 2>/dev/null; then
+        echo "FAIL: rebuilder build but the sweep logged neither a stash nor a repair"
+        KILL_FAIL=1
+      fi
+    fi
+  fi
+fi
+if [ "${KILL_FAIL:-0}" = "1" ]; then FAIL=1; fi
+tap_label "Stop recording" "closed PAVISE_" || adb shell am force-stop "$PKG" >/dev/null 2>&1 || true
+sleep 3
+dump_logcat after-killtest
 
 say "the recordings list must show frames and offer delete"
 adb shell am force-stop "$PKG" >/dev/null 2>&1
@@ -394,8 +712,14 @@ else
   FAIL=1
 fi
 
+# The recordings-list and About sections run after the assertions block above,
+# so their failures are folded in here, at the end, where they can actually fire.
+if [ "${LISTING_FAIL:-0}" = "1" ]; then FAIL=1; fi
+if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
+
 if [ "$FAIL" -ne 0 ]; then
   say "diagnosis"
+  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0}"
   grep -hE "Force finishing|ANR in|has died|Killing|crash" logcat-*.txt 2>/dev/null | head -20
   adb shell ls -laR "$DIR" 2>/dev/null | head -20
   exit 1
