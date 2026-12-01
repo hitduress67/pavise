@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use ndk_sys::*;
@@ -23,6 +23,11 @@ const AUDIO_CHANNELS: i32 = 1;
 const AUDIO_BITRATE: i32 = 64_000;
 /// Deep enough that draining once per video frame cannot overrun the mic.
 const AUDIO_BUFFER_FRAMES: i32 = 4096;
+/// Frames pulled from the mic per read; the AAC encoder takes 1024-frame inputs.
+const AUDIO_FRAMES_PER_READ: i32 = 1024;
+/// How long the two camera threads wait for each other after priming
+/// their audio encoders before either opens its first segment.
+const PRIME_BARRIER_TIMEOUT_MS: u64 = 2000;
 const NO_TRACK: usize = usize::MAX;
 
 /// How long the encoder dequeue blocks when there is nothing to hand back. Sleeping here is
@@ -51,6 +56,42 @@ const RECENT_CAP: usize = 8;
 /// revoked it). The capture loop reads this and stops with a real error instead of
 /// polling a dead device and recording nothing.
 static CAMERA_LOST: AtomicBool = AtomicBool::new(false);
+
+/// `std::sync::Barrier` with a timeout: a dead peer must not stall a
+/// recording. Returns true when all parties arrived, false on timeout.
+struct TimedBarrier {
+    state: Mutex<(u64, u64)>, // (arrived this generation, generation)
+    cond: Condvar,
+    parties: u64,
+}
+
+impl TimedBarrier {
+    fn new(parties: u64) -> Self {
+        TimedBarrier {
+            state: Mutex::new((0, 0)),
+            cond: Condvar::new(),
+            parties,
+        }
+    }
+
+    fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let gen = g.1;
+        g.0 += 1;
+        if g.0 >= self.parties {
+            g.0 = 0;
+            g.1 += 1;
+            self.cond.notify_all();
+            return true;
+        }
+        let (g, _) = self
+            .cond
+            .wait_timeout(g, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        g.1 != gen
+    }
+}
+
 
 unsafe extern "C" fn on_device_disconnected(_ctx: *mut c_void, _dev: *mut ACameraDevice) {
     CAMERA_LOST.store(true, Ordering::Release);
@@ -141,6 +182,10 @@ pub struct Cfg {
     pub bitrate: i32,
     pub fps: i32,
     pub audio: bool,
+    /// Record sound into the front file too in `both` mode (shared mic,
+    /// second AAC encoder). Opt-in, default off: the power gate (PR #5)
+    /// keeps it off until the battery cost is measured at <=~5%.
+    pub dual_audio: bool,
     /// 0 = keep until the ring evicts it.
     pub max_age_days: u32,
     /// Open the cameras for a live view only: no encoder, no files.
@@ -164,6 +209,10 @@ impl Cfg {
             bitrate: g("bitrate", 16_000_000) as i32,
             fps: g("fps", 30) as i32,
             audio: v.get("audio").and_then(|x| x.as_bool()).unwrap_or(true),
+            dual_audio: v
+                .get("dual_audio")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
             max_age_days: g("max_age_days", 0).clamp(0, 3650) as u32,
             preview_only: v
                 .get("preview_only")
@@ -426,23 +475,25 @@ impl Seg {
     }
 }
 
-/// AAudio microphone -> AAC encoder. Owned by the camera thread so it shares the
-/// same ALooper tick and writes into the same segment.
-struct AudioIn {
+/// The single microphone: one AAudio input stream, PCM out, no encoder.
+/// Owned by exactly one thread — the dedicated capture thread in `both`
+/// mode, the camera thread in single-camera mode. Never shared.
+struct MicCapture {
     stream: *mut AAudioStream,
-    codec: *mut AMediaCodec,
-    fmt: *mut AMediaFormat,
     frames: i64,
     pcm: Vec<u8>,
+    /// Set once the first AAudio read error has been logged, so a dead
+    /// stream logs once instead of once per 2 ms spin.
+    read_err_logged: bool,
 }
 
-impl AudioIn {
+impl MicCapture {
     /// Open the microphone, degrading settings rather than giving up.
     ///
     /// A phone that refuses the CAMCORDER preset or the deep buffer would otherwise record
     /// silent video, which looks like a broken app rather than a fussy audio HAL. Each
     /// attempt drops one nicety, and the reason is logged either way.
-    unsafe fn open() -> Option<AudioIn> {
+    unsafe fn open() -> Option<MicCapture> {
         // (input preset, deep buffer?) — most capable first.
         let attempts: [(i32, bool); 3] = [
             (AAUDIO_INPUT_PRESET_CAMCORDER as i32, true),
@@ -494,8 +545,84 @@ impl AudioIn {
             log::warn("microphone unavailable — recording video only");
             return None;
         }
+        // The stream is opened stopped: without requestStart it delivers no
+        // samples at all (AAudioStream_read returns INVALID_STATE), and the
+        // capture thread spins forever pushing nothing. The split of AudioIn
+        // into MicCapture dropped this call, which is why dual audio shipped
+        // a mic that never started. A start failure is audio-fatal, not
+        // retryable here — close the stream and record video-only.
+        let started = AAudioStream_requestStart(stream);
+        if started != 0 {
+            log::warn(&format!(
+                "microphone opened but could not start: AAudio error {} — recording video only",
+                started
+            ));
+            AAudioStream_close(stream);
+            return None;
+        }
+        log::info("microphone started: 44100 Hz mono");
 
-        let mime = CString::new("audio/mp4a-latm").ok()?;
+        Some(MicCapture {
+            stream,
+            frames: 0,
+            pcm: vec![0u8; 4096 * AUDIO_CHANNELS as usize * 2],
+            read_err_logged: false,
+        })
+    }
+
+    /// Read up to 1024 frames (non-blocking). Returns frames read, 0 when
+    /// the mic had nothing ready. The frame number of the first sample in
+    /// `pcm` is `frames - n` — the shared sample counter.
+    unsafe fn read_once(&mut self) -> i32 {
+        let n = AAudioStream_read(
+            self.stream,
+            self.pcm.as_mut_ptr() as *mut c_void,
+            AUDIO_FRAMES_PER_READ,
+            0,
+        );
+        if n < 0 && !self.read_err_logged {
+            self.read_err_logged = true;
+            log::warn(&format!(
+                "microphone read error {} (AAudio) — no PCM will flow until the stream is restarted",
+                n
+            ));
+        }
+        if n > 0 {
+            self.frames += n as i64;
+        }
+        if n > 0 {
+            n
+        } else {
+            0
+        }
+    }
+
+    unsafe fn close(&mut self) {
+        AAudioStream_requestStop(self.stream);
+        AAudioStream_close(self.stream);
+        self.stream = std::ptr::null_mut();
+    }
+}
+
+/// One AAC encoder, owned by one camera thread. Fed PCM either from the
+/// shared fan-out (`both` mode) or from that thread's own MicCapture.
+/// Never shared between threads: AMediaCodec is not thread-safe here.
+struct AacEncoder {
+    codec: *mut AMediaCodec,
+    fmt: *mut AMediaFormat,
+    /// Fan-out bytes already logged as dropped, so a slow consumer logs
+    /// once per drop batch instead of once per read.
+    dropped_seen: u64,
+    /// Input frames actually queued into the encoder (priming proof #1).
+    fed_frames: u64,
+    /// Finished AAC packets dequeued (priming proof #2: real audio out).
+    out_packets: u64,
+}
+
+impl AacEncoder {
+    /// Create the 64 kbps AAC-LC encoder (same settings as before).
+    unsafe fn open() -> Result<AacEncoder, String> {
+        let mime = CString::new("audio/mp4a-latm").map_err(|_| "bad mime".to_string())?;
         let fmt = AMediaFormat_new();
         AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime.as_ptr());
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_SAMPLE_RATE, AUDIO_SAMPLE_RATE);
@@ -507,8 +634,7 @@ impl AudioIn {
         let codec = AMediaCodec_createEncoderByType(mime.as_ptr());
         if codec.is_null() {
             AMediaFormat_delete(fmt);
-            AAudioStream_close(stream);
-            return None;
+            return Err("no AAC encoder".into());
         }
         let cfg = AMediaCodec_configure(
             codec,
@@ -518,63 +644,60 @@ impl AudioIn {
             AMEDIACODEC_CONFIGURE_FLAG_ENCODE as u32,
         );
         AMediaFormat_delete(fmt);
-        if cfg.0 != 0 || AMediaCodec_start(codec).0 != 0 {
+        if cfg.0 != 0 {
             AMediaCodec_delete(codec);
-            AAudioStream_close(stream);
-            return None;
+            return Err(format!("AAC encoder configure failed (status {})", cfg.0));
         }
-        if AAudioStream_requestStart(stream) != 0 {
-            AMediaCodec_stop(codec);
+        if AMediaCodec_start(codec).0 != 0 {
             AMediaCodec_delete(codec);
-            AAudioStream_close(stream);
-            return None;
+            return Err("AAC encoder start failed".into());
         }
-
-        Some(AudioIn {
-            stream,
-            codec,
-            fmt: std::ptr::null_mut(),
-            frames: 0,
-            pcm: vec![0u8; 4096 * AUDIO_CHANNELS as usize * 2],
-        })
+        Ok(AacEncoder { codec, fmt: std::ptr::null_mut(), dropped_seen: 0, fed_frames: 0, out_packets: 0 })
     }
 
-    /// Pull PCM from the mic, encode it to AAC and emit the finished packets.
-    /// Returns frames read (0 = the mic had nothing ready).
-    unsafe fn pump_once(&mut self, seg: &mut Option<Seg>) -> i32 {
-        let frames_per_read = 1024;
-        let n = AAudioStream_read(
-            self.stream,
-            self.pcm.as_mut_ptr() as *mut c_void,
-            frames_per_read,
-            0,
-        );
-        if n > 0 {
-            let bytes = n as usize * AUDIO_CHANNELS as usize * 2;
-            let pts = self.frames * 1_000_000 / AUDIO_SAMPLE_RATE as i64;
-            self.frames += n as i64;
+    fn fmt(&self) -> *mut AMediaFormat {
+        self.fmt
+    }
 
+    /// PCM frames queued into the encoder so far.
+    fn fed_frames(&self) -> u64 {
+        self.fed_frames
+    }
+
+    /// Finished (non-CSD) AAC packets produced so far.
+    fn out_packets(&self) -> u64 {
+        self.out_packets
+    }
+
+    /// Encode `pcm` (mono s16) in 1024-frame chunks. `start_frame` is the
+    /// absolute frame number of `pcm[0]` from the shared capture counter.
+    unsafe fn encode(&mut self, pcm: &[u8], start_frame: i64, seg: &mut Option<Seg>) {
+        let frame_bytes = AUDIO_CHANNELS as usize * 2;
+        let chunk = AUDIO_FRAMES_PER_READ as usize * frame_bytes;
+        for (i, part) in pcm.chunks(chunk).enumerate() {
+            let pts = (start_frame + (i * AUDIO_FRAMES_PER_READ as usize) as i64)
+                * 1_000_000
+                / AUDIO_SAMPLE_RATE as i64;
             let idx = AMediaCodec_dequeueInputBuffer(self.codec, 0);
             if idx >= 0 {
                 let mut cap: usize = 0;
                 let buf = AMediaCodec_getInputBuffer(self.codec, idx as usize, &mut cap);
-                if !buf.is_null() && cap >= bytes {
-                    std::ptr::copy_nonoverlapping(self.pcm.as_ptr(), buf, bytes);
+                if !buf.is_null() && cap >= part.len() {
+                    std::ptr::copy_nonoverlapping(part.as_ptr(), buf, part.len());
+                    self.fed_frames += (part.len() / frame_bytes) as u64;
                     AMediaCodec_queueInputBuffer(
-                        self.codec,
-                        idx as usize,
-                        0,
-                        bytes,
-                        pts as u64,
-                        0,
-                    );
+                        self.codec, idx as usize, 0, part.len(), pts as u64, 0);
                 } else if !buf.is_null() {
                     // Not enough room: hand the buffer back empty rather than truncating.
                     AMediaCodec_queueInputBuffer(self.codec, idx as usize, 0, 0, 0, 0);
                 }
             }
         }
+        self.drain_output(seg);
+    }
 
+    /// Emit finished AAC packets into `seg` and pick up the output format.
+    unsafe fn drain_output(&mut self, seg: &mut Option<Seg>) {
         loop {
             let mut info: AMediaCodecBufferInfo = std::mem::zeroed();
             let oi = AMediaCodec_dequeueOutputBuffer(self.codec, &mut info, 0);
@@ -583,6 +706,7 @@ impl AudioIn {
                 let is_csd =
                     (info.flags as i32) & (AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG as i32) != 0;
                 if !is_csd && info.size > 0 {
+                    self.out_packets += 1;
                     if let Some(s) = seg.as_mut() {
                         let mut olen: usize = 0;
                         let p = AMediaCodec_getOutputBuffer(self.codec, idx, &mut olen);
@@ -596,36 +720,56 @@ impl AudioIn {
                 break;
             }
         }
-        if n > 0 {
-            n
-        } else {
-            0
-        }
-    }
-
-    /// Empty the mic. Called once per encoded video frame (~30/s), which with the deep
-    /// buffer above keeps up with 44.1 kHz without spinning.
-    unsafe fn drain(&mut self, seg: &mut Option<Seg>) {
-        for _ in 0..8 {
-            if self.pump_once(seg) <= 0 {
-                break;
-            }
-        }
     }
 
     unsafe fn close(&mut self) {
-        AAudioStream_requestStop(self.stream);
-        AAudioStream_close(self.stream);
-        self.stream = std::ptr::null_mut();
         AMediaCodec_stop(self.codec);
         AMediaCodec_delete(self.codec);
         self.codec = std::ptr::null_mut();
     }
 }
 
+/// One audio step for a camera thread: pull PCM from the fan-out
+/// (`both` mode) or this thread's own mic (single-camera mode) and encode it.
+/// Returns true when PCM was encoded (false = nothing was ready).
+unsafe fn feed_encoder(
+    enc: &mut AacEncoder,
+    mic: &mut Option<MicCapture>,
+    fanout: &Option<Arc<crate::audio::AudioFanout>>,
+    cursor: &mut u64,
+    seg: &mut Option<Seg>,
+) -> bool {
+    if let Some(f) = fanout.as_ref() {
+        let dropped = f.dropped();
+        if dropped > enc.dropped_seen {
+            log::warn(&format!("audio fan-out dropped {} bytes", dropped));
+            enc.dropped_seen = dropped;
+        }
+        let (pcm, start_frame) = f.read_with_frame(cursor);
+        if pcm.is_empty() {
+            enc.drain_output(seg);
+            return false;
+        }
+        enc.encode(&pcm, start_frame, seg);
+        return true;
+    }
+    if let Some(m) = mic.as_mut() {
+        let n = m.read_once();
+        if n > 0 {
+            let bytes = n as usize * AUDIO_CHANNELS as usize * 2;
+            let start_frame = m.frames - n as i64;
+            enc.encode(&m.pcm[..bytes], start_frame, seg);
+            return true;
+        }
+    }
+    enc.drain_output(seg);
+    false
+}
+
 pub struct Recorder {
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
+    capture: Option<JoinHandle<()>>,
 }
 
 impl Recorder {
@@ -667,31 +811,72 @@ impl Recorder {
         let stop = Arc::new(AtomicBool::new(false));
         CAMERA_LOST.store(false, Ordering::Release);
 
-        // Dual audio, Stage 1 (skeleton): one mic, two files. The fan-out
-        // is created here and shared with both camera threads in Stage 2;
-        // today each thread still owns its own AudioIn and only the rear
-        // thread captures (see run_camera). Creating it now proves the
-        // plumbing compiles and is host-tested; it changes no behaviour
-        // and the front file is still video-only until Stage 2 lands.
-        // (Placed here, before the engine-start log, so this hunk does
-        // not touch the log block the timestamp patch edits.)
-        let _audio_fanout = if cfg.mode == "both" && cfg.audio {
-            log::info("dual audio: fan-out created (Stage 1 — rear file still carries the only audio track)");
-            Some(std::sync::Arc::new(crate::audio::AudioFanout::new()))
+        // Dual audio, Stage 2: one mic, two encoders. When it is on
+        // (`both` mode + sound on + the opt-in toggle), a dedicated
+        // capture thread owns the single AAudio stream and pushes PCM
+        // into the fan-out; both camera threads own only an AAC encoder
+        // and rendezvous on the priming barrier before their first segment.
+        // Single-camera mode is unchanged: direct capture, no fan-out.
+        // Power gate (PR #5): the decision lives in audio.rs so the host
+        // tests cover it; rec.rs only applies it.
+        let dual_audio = crate::audio::dual_audio_enabled(&cfg.mode, cfg.audio, cfg.dual_audio);
+        let audio_fanout: Option<Arc<crate::audio::AudioFanout>> = if dual_audio {
+            log::info("dual audio: fan-out created, one mic feeding two AAC encoders");
+            Some(Arc::new(crate::audio::AudioFanout::new()))
         } else {
             None
         };
+        let audio_barrier: Option<Arc<TimedBarrier>> = if dual_audio {
+            Some(Arc::new(TimedBarrier::new(2)))
+        } else {
+            None
+        };
+        let mut capture_handle: Option<JoinHandle<()>> = None;
+        if dual_audio {
+            let fanout = audio_fanout.clone().unwrap();
+            let stop_c = stop.clone();
+            let stats_c = stats.clone();
+            capture_handle = Some(std::thread::spawn(move || {
+                let Some(mut cap) = (unsafe { MicCapture::open() }) else {
+                    log::warn("dual audio: capture thread stopping — microphone unavailable");
+                    stats_c.set_error("microphone unavailable".to_string());
+                    return;
+                };
+                let mut first_push_logged = false;
+                while !stop_c.load(Ordering::Acquire) {
+                    let n = unsafe { cap.read_once() };
+                    if n > 0 {
+                        let bytes = n as usize * AUDIO_CHANNELS as usize * 2;
+                        fanout.push(&cap.pcm[..bytes]);
+                        if !first_push_logged {
+                            first_push_logged = true;
+                            log::info(&format!(
+                                "dual audio: mic streaming — first {} frames pushed to fan-out",
+                                n
+                            ));
+                        }
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+                if cap.frames == 0 {
+                    log::warn("dual audio: capture thread stopping — mic delivered 0 frames this run");
+                }
+                unsafe { cap.close() };
+            }));
+        }
         stats.active.store(targets.len() as u64, Ordering::Release);
         stats.running.store(true, Ordering::Release);
 
         log::info(&format!(
-            "engine start: mode={} lens={} seg={}s retention={}min preview={} timestamp={} out={}",
+            "engine start: mode={} lens={} seg={}s retention={}min preview={} timestamp={} dual_audio={} out={}",
             cfg.mode,
             cfg.lens,
             cfg.segment_seconds,
             cfg.retention_minutes,
             cfg.preview_only,
             cfg.timestamp_overlay,
+            dual_audio,
             dir.display()
         ));
         for (id, tag) in &targets {
@@ -709,23 +894,27 @@ impl Recorder {
             } else {
                 preview_back.clone()
             };
-            // One mic per device: with two pipelines only the rear one captures
-            // audio, otherwise the second AAudio open fails (or doubles the sound).
-            let want_audio = cfg.audio && tag != "front";
-            // Stage 2 (dual audio): the front thread keeps want_audio=false
-            // for *capture*, but gains an AAC encoder fed from the shared
-            // AudioFanout — see dual-audio-NOTES.md. Do not flip this line
-            // until the fan-out, the per-thread encoders and the priming
-            // for both of them all exist.
-            if cfg.audio && !want_audio {
-                // Say it out loud: a file with no audio track looks like a bug otherwise.
-                log::info(
-                    "front camera: video only — one microphone, and the rear file carries the sound",
-                );
+            // One mic per device: in `both` mode the capture thread owns the
+            // single AAudio stream; both camera threads own only an AAC
+            // encoder fed from the fan-out. Never open a second stream.
+            // Stage 1 fallback when dual audio is off: only the rear thread
+            // records sound, exactly as before this PR — the front file is
+            // video-only and no second AAudio stream is ever opened.
+            let want_audio = crate::audio::camera_wants_audio(cfg.audio, dual_audio, tag);
+            let fanout = audio_fanout.clone();
+            let prime_barrier = audio_barrier.clone();
+            if cfg.audio && tag == "front" && fanout.is_some() {
+                log::info("front camera: audio from shared mic (dual audio)");
+            }
+            if cfg.audio && tag == "front" && fanout.is_none() {
+                log::info("front camera: video-only (dual audio off — rear file carries the sound)");
             }
             handles.push(std::thread::spawn(move || {
                 let r = unsafe {
-                    run_camera(&cfg, &id, tag, &dir, &stop, &stats, &preview, want_audio)
+                    run_camera(
+                        &cfg, &id, tag, &dir, &stop, &stats, &preview, want_audio, fanout,
+                        prime_barrier,
+                    )
                 };
                 if let Err(e) = r {
                     stats.set_error(format!("{} camera: {}", tag, e));
@@ -735,12 +924,19 @@ impl Recorder {
                 }
             }));
         }
-        Ok(Recorder { stop, handles })
+        Ok(Recorder {
+            stop,
+            handles,
+            capture: capture_handle,
+        })
     }
 
     pub fn stop(self) {
         self.stop.store(true, Ordering::Release);
         for h in self.handles {
+            let _ = h.join();
+        }
+        if let Some(h) = self.capture {
             let _ = h.join();
         }
     }
@@ -1231,6 +1427,8 @@ unsafe fn run_camera(
     stats: &Stats,
     preview: &PreviewCtl,
     want_audio: bool,
+    fanout: Option<Arc<crate::audio::AudioFanout>>,
+    prime_barrier: Option<Arc<TimedBarrier>>,
 ) -> Result<(), String> {
     ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS as i32);
 
@@ -1491,32 +1689,82 @@ unsafe fn run_camera(
     }
 
     // --- microphone ----------------------------------------------------
-    // Only one pipeline owns the mic: a phone has one input stream, and a second
-    // AAudio open either fails or records the same sound twice. In `both` mode the
-    // rear file carries the audio, the front file is video-only.
-    let mut mic = if want_audio { AudioIn::open() } else { None };
-    if want_audio && mic.is_none() {
-        stats.set_error(format!("{} camera: microphone unavailable", tag));
+    // Stage 2 (dual audio): one capture, two encoders. In `both` mode the
+    // capture thread owns the mic and pushes PCM into `fanout`; each camera
+    // thread owns only an AacEncoder fed from its own cursor. In
+    // single-camera mode this thread captures directly — no fan-out, no barrier.
+    let mut mic: Option<MicCapture> = None;
+    let mut enc: Option<AacEncoder> = None;
+    let mut fanout_cursor: u64 = 0;
+    if want_audio {
+        match AacEncoder::open() {
+            Ok(e) => enc = Some(e),
+            Err(reason) => {
+                // Never fail the whole recording for the second audio track:
+                // the file goes video-only and the error is visible.
+                let msg = if tag == "front" {
+                    format!("front audio encoder failed: {}", reason)
+                } else {
+                    format!("{} camera: audio encoder failed: {}", tag, reason)
+                };
+                log::warn(&msg);
+                stats.set_error(format!("{} audio encoder failed: {}", tag, reason));
+            }
+        }
+        if fanout.is_none() && enc.is_some() {
+            mic = MicCapture::open();
+            if mic.is_none() {
+                stats.set_error(format!("{} camera: microphone unavailable", tag));
+            }
+        }
     }
 
     // Prime the AAC encoder before the first segment opens. MediaMuxer fixes its track
     // list at start(), so a segment opened before the audio format is known stays
     // video-only for its whole length — which is exactly what happened when the mic was
     // pumped on the same tight loop as the video: the ordering hid the race.
-    if let Some(m) = mic.as_mut() {
+    // Priming succeeds only when the encoder has actually emitted an AAC packet.
+    // "Format ready" alone proved nothing: the encoder reports its format from its
+    // configuration with zero input frames, so both cameras logged "audio format
+    // ready" on a run where the mic never started and no audio was ever recorded.
+    if let Some(e) = enc.as_mut() {
         let mut scratch: Option<Seg> = None;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
-        while m.fmt.is_null() && std::time::Instant::now() < deadline {
-            m.drain(&mut scratch);
+        while e.out_packets() == 0 && std::time::Instant::now() < deadline {
+            feed_encoder(e, &mut mic, &fanout, &mut fanout_cursor, &mut scratch);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        if m.fmt.is_null() {
+        if e.out_packets() > 0 {
+            log::info(&format!(
+                "{} camera: audio primed — {} PCM frames encoded, {} AAC packets out, format {}",
+                tag,
+                e.fed_frames(),
+                e.out_packets(),
+                if e.fmt().is_null() { "pending" } else { "ready" }
+            ));
+        } else if e.fed_frames() > 0 {
             log::warn(&format!(
-                "{} camera: audio encoder reported no format, first segment will be video-only",
+                "{} camera: audio priming FAILED — {} PCM frames fed but no AAC packet out in 800ms; segments will carry a silent audio track",
+                tag, e.fed_frames()
+            ));
+        } else if e.fmt().is_null() {
+            log::warn(&format!(
+                "{} camera: audio priming FAILED — no PCM reached the encoder in 800ms (mic silent or capture thread dead); first segment will be video-only",
                 tag
             ));
         } else {
-            log::info(&format!("{} camera: audio format ready, segments will carry sound", tag));
+            log::warn(&format!(
+                "{} camera: audio priming FAILED — format ready but no PCM reached the encoder in 800ms; segments will carry a silent audio track",
+                tag
+            ));
+        }
+    }
+    // Rendezvous: neither thread opens its first segment until both
+    // encoders are primed — or the wait times out, so a dead peer cannot
+    // stall the other camera. Runs even when this thread's encoder failed.
+    if let Some(b) = prime_barrier.as_ref() {
+        if !b.wait_timeout(std::time::Duration::from_millis(PRIME_BARRIER_TIMEOUT_MS)) {
+            log::warn(&format!("{} camera: audio priming barrier timed out — starting without the other camera", tag));
         }
     }
 
@@ -1548,9 +1796,14 @@ unsafe fn run_camera(
 
             // A camera that never delivers a frame is indistinguishable from a slow
             // one in the status JSON; say so out loud once.
+            // `seg` is None until the first encoded frame opens a segment. (The old
+            // check read the closed-segment counter, which stays 0 until the first
+            // 60 s segment closes — so it cried wolf on every healthy run at 15 s,
+            // and its "frames are not reaching the encoder" line was not evidence
+            // of anything.)
             if !stall_logged
                 && recording_started.elapsed().as_secs() >= 15
-                && stats.segments.load(Ordering::Relaxed) == 0
+                && seg.is_none()
             {
                 stall_logged = true;
                 log::warn(&format!(
@@ -1576,21 +1829,30 @@ unsafe fn run_camera(
                 }
             }
 
-            if let Some(m) = mic.as_mut() {
-                m.drain(&mut seg);
+            if let Some(e) = enc.as_mut() {
+                // Drain cadence preserved: up to 8 reads per video frame.
+                for _ in 0..8 {
+                    if !feed_encoder(e, &mut mic, &fanout, &mut fanout_cursor, &mut seg) {
+                        break;
+                    }
+                }
             }
             if stats.frames.load(Ordering::Relaxed) > 0 {
                 sess.mark_proved();
             }
-            let afmt = mic.as_ref().map(|m| m.fmt).unwrap_or(std::ptr::null_mut());
+            let afmt = enc.as_ref().map(|e| e.fmt()).unwrap_or(std::ptr::null_mut());
             // ensure_space() sets the error; stop cleanly instead of writing into a
             // full disk, which would truncate the segment being written.
             if !pump_video(codec, &mut vfmt, afmt, &mut seg, cfg, dir, tag, stats, ENCODE_WAIT_US, true) {
                 break;
             }
         }
+        if let Some(e) = enc.as_mut() {
+            // Final drain: encode any PCM still in the fan-out / mic.
+            feed_encoder(e, &mut mic, &fanout, &mut fanout_cursor, &mut seg);
+            e.close();
+        }
         if let Some(m) = mic.as_mut() {
-            m.drain(&mut seg);
             m.close();
         }
         AMediaCodec_stop(codec);
