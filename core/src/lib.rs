@@ -24,6 +24,16 @@ mod rec;
 #[cfg(target_os = "android")]
 mod overlay;
 
+/// Stage 2: EGL timestamp burn-in (see `gl`).
+#[cfg(target_os = "android")]
+mod gl;
+
+/// JavaVM captured once at `nativeStart`, so the EGL pass can attach its
+/// render thread from a native recording thread that has no `JNIEnv`.
+/// Best-effort only: recording must never fail for lack of a VM.
+#[cfg(target_os = "android")]
+pub(crate) static JAVA_VM: std::sync::OnceLock<jni::JavaVM> = std::sync::OnceLock::new();
+
 #[cfg(target_os = "android")]
 mod android_api {
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -215,6 +225,15 @@ mod android_api {
             let v: serde_json::Value =
                 serde_json::from_str(&cfg_s).map_err(|e| format!("bad config json: {}", e))?;
             let cfg = rec::Cfg::from_json(&v);
+
+            // Stage 2: capture the JavaVM once so the EGL timestamp pass can
+            // attach its render thread. Best-effort — recording must never
+            // fail for lack of a VM.
+            if crate::JAVA_VM.get().is_none() {
+                if let Ok(vm) = env.get_java_vm() {
+                    let _ = crate::JAVA_VM.set(vm);
+                }
+            }
 
             let st = stats();
             st.set_error("");

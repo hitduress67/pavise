@@ -1477,6 +1477,57 @@ unsafe fn run_camera(
             return Err(last_err);
         }
     };
+
+    // --- Stage 2: EGL timestamp burn-in --------------------------------
+    // When the overlay is on, the camera feeds a SurfaceTexture and the GL
+    // compositor draws each frame (plus the timestamp stamp) into the
+    // encoder's input surface. Any setup failure falls back to the direct
+    // path — a missing stamp must never mean a missing recording, and
+    // setup fallback does not set stats.error.
+    let mut compositor: Option<crate::gl::GlCompositor> = None;
+    if cfg.timestamp_overlay {
+        match crate::JAVA_VM.get() {
+            Some(vm) => match crate::gl::GlCompositor::new_with_vm(vm, used.0, used.1) {
+                Ok(mut g) => {
+                    let setup = (|| -> Result<(), String> {
+                        g.start()?;
+                        g.attach_window(surface)?;
+                        if !sess.rebuild(dev, g.camera_window(), preview.current()) {
+                            return Err("capture session rebuild for overlay failed".into());
+                        }
+                        Ok(())
+                    })();
+                    match setup {
+                        Ok(()) => compositor = Some(g),
+                        Err(e) => {
+                            log::warn(&format!("timestamp overlay unavailable: {}", e));
+                            // The rebuild above already closed the direct
+                            // session on failure; restore it before
+                            // continuing unstamped.
+                            let _ = g.detach_window();
+                            g.stop();
+                            drop(g);
+                            if !sess.rebuild(dev, surface, preview.current()) {
+                                ACameraDevice_close(dev);
+                                ACameraManager_delete(mgr);
+                                return Err(format!(
+                                    "overlay setup failed and direct session could not be restored: {}",
+                                    e
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn(&format!("timestamp overlay unavailable: {}", e));
+                }
+            },
+            None => {
+                log::warn("timestamp overlay unavailable: no JavaVM captured");
+            }
+        }
+    }
+
     if used != (cfg.width, cfg.height) {
         stats.set_error(format!(
             "{} camera: {}x{} not supported, recording at {}x{}",
@@ -1546,6 +1597,26 @@ unsafe fn run_camera(
             // pump_video's encoder dequeue, not here.
             ALooper_pollOnce(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
 
+            // Stage 2: a mid-recording GL failure stops the render thread;
+            // surface it instead of silently losing frames. If the
+            // compositor is dead, the camera would stall against its
+            // SurfaceTexture, so rebuild the session on the direct path
+            // and keep recording unstamped.
+            let gl_err = compositor.as_ref().and_then(|g| g.take_error());
+            if let Some(e) = gl_err {
+                log::warn(&format!("timestamp overlay failed: {}", e));
+                stats.set_error(format!("timestamp overlay failed: {}", e));
+                if let Some(mut g) = compositor.take() {
+                    let _ = g.detach_window();
+                    g.stop();
+                    drop(g);
+                }
+                if !sess.rebuild(dev, surface, preview.current()) {
+                    log::warn("timestamp overlay failed: direct session rebuild failed, stopping");
+                    break;
+                }
+            }
+
             // A camera that never delivers a frame is indistinguishable from a slow
             // one in the status JSON; say so out loud once.
             if !stall_logged
@@ -1571,7 +1642,13 @@ unsafe fn run_camera(
             // The preview surface appears/disappears with the Activity. Leaving a
             // dead window in the session would tear recording down, so rebuild.
             if preview.take_dirty() {
-                if !sess.rebuild(dev, surface, preview.current()) {
+                // Stage 2: while the overlay is on, the camera feeds the
+                // compositor's window, not the encoder surface directly.
+                let enc_target = compositor
+                    .as_ref()
+                    .map(|g| g.camera_window())
+                    .unwrap_or(surface);
+                if !sess.rebuild(dev, enc_target, preview.current()) {
                     stats.set_error(format!("{} camera: preview reattach failed", tag));
                 }
             }
@@ -1603,6 +1680,13 @@ unsafe fn run_camera(
 
     // --- teardown (reverse of setup) -----------------------------------
     sess.close();
+    // Stage 2: detach the encoder surface from the GL compositor and stop
+    // the render thread before the surface is released. Dropping the
+    // compositor also releases its camera window.
+    if let Some(mut g) = compositor.take() {
+        let _ = g.detach_window();
+        g.stop();
+    }
     ANativeWindow_release(surface);
     AMediaCodec_delete(codec);
     ACameraDevice_close(dev);
