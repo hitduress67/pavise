@@ -26,7 +26,7 @@ com.pavise.dashcam · v0.9.0 · minSdk 26 · targetSdk 34 · arm64-v8a · GPL-3.
 | **Normal or wide lens** | The rear camera is chosen by metadata, not by name: `normal` = the sensor with the largest pixel array (the main sensor), `wide` = the smallest focal length (the ultra-wide). Works on Samsung, Pixel and other multi-sensor phones without per-device tables. |
 | **Audio** | AAudio `CAMCORDER` input preset (no AGC, no denoise — it should hear what you heard) encoded to AAC-LC and muxed as a second track. One mic per device: in `both` mode the rear file carries the sound. |
 | **Impact lock** | Accelerometer watchdog at three sensitivities. A jolt locks the clip being written **and the three before it** — the footage that led up to the event is the footage you need — and locked clips are invisible to the ring buffer and to auto-delete. |
-| **Manual lock** | One button, same mechanism, for the times the phone saw something the accelerometer did not. |
+| **Manual protect** | One tap keeps the video being recorded — for the times the phone saw something the accelerometer did not. The button says what it does rather than "lock the clip", because a ring buffer is not obvious. |
 | **Keep the last N minutes** | One tap moves the last *N* minutes of the loop into a `Saved/` folder that neither the ring buffer nor auto-delete can reach, and the recording keeps rolling. The Alibi move: evidence in hand without stopping the dashcam. |
 | **Crash-safe files** | Segments are written as `…mp4.part` and renamed to `.mp4` only once the muxer has written its `moov` atom. A process kill leaves an obviously incomplete `.part` file instead of a truncated MP4 that looks valid, and stale `.part` files are swept on the next start. |
 | **Low-storage guard** | Below 220 MB free the ring is evicted aggressively; below 40 MB recording stops with an explanation instead of writing a file no player can open. |
@@ -35,6 +35,9 @@ com.pavise.dashcam · v0.9.0 · minSdk 26 · targetSdk 34 · arm64-v8a · GPL-3.
 | **Save anywhere** | App storage (internal or SD card, no permission) or any folder via the Storage Access Framework picker, with the retention window mirrored into that folder. A failed copy keeps the staged file — a recording is never lost to a storage error. |
 | **Watch, share, export** | In-app playback and share through a restricted `ContentProvider` (no androidx needed), and a lossless merge of all batches into one movie via `AMediaExtractor` + `AMediaMuxer` — no re-encode. |
 | **Resume after reboot** | Optional. If Android refuses the background camera start, the app posts a notification instead of failing silently. |
+| **Recordings browser** | Every clip with its date, camera, size and duration. Tap to play in the app, share, or delete; protected clips carry a badge. Files go through the same restricted provider as sharing, so no storage permission is involved. |
+| **First-run setup** | Camera, microphone and notification permissions are listed on the main screen with their real state and a one-tap fix, plus a route into app settings when a permission was denied for good. The battery-optimisation exemption is requested on first launch, with the reason. |
+| **Diagnostics** | Permissions, battery exemption, quality profile, storage, engine status and the native log in one shareable screen. The engine mirrors its log to `pavise.log` in the recording folder, so a failure on someone else's phone can be diagnosed without a cable. |
 
 ## Install
 
@@ -55,10 +58,11 @@ would be rejected by Android as an update — the workflow fails rather than shi
 adb install -r Pavise-0.9.0-arm64-v8a.apk     # from Releases
 ```
 
-Android will ask for camera, microphone and notification permission on first launch.
-Then, once, in Settings: **Allow background recording** (battery-optimisation
-exemption). A wake lock keeps the CPU awake but does not defeat Doze, so without that
-exemption a Samsung or Pixel can still kill the loop overnight.
+Android will ask for camera, microphone and notification permission on first launch. Pavise
+then asks once for the battery-optimisation exemption, with the reason: a wake lock keeps the
+CPU awake but does not defeat Doze, so without that exemption a Samsung or Pixel can still kill
+the loop overnight. Decline it and the main screen keeps a reminder; Settings → Background has
+the same switch.
 
 ## Release process
 
@@ -192,9 +196,12 @@ install an update signed with the same or lower code.
 
 ```
 app/src/main/java/com/pavise/dashcam/     Java shell
-  MainActivity.java      preview, one button, lock-now, status
-  SettingsActivity.java  every setting, storage picker, file browser, export
+  MainActivity.java      preview, one button, protect, status, setup card
+  RecordingsActivity.java clip list: play, share, delete
+  PlayerActivity.java    in-app playback
+  SettingsActivity.java  every setting, storage picker, file browser, export, diagnostics
   DashcamService.java    foreground service, wake lock, SAF migration, thermal guard
+  Setup.java             permissions, first-run battery exemption, what is missing
   AppLock.java           PIN gate (SHA-256, constant-time)
   Storage.java           app volume vs SAF folder
   RecordingProvider.java content:// access for play/share

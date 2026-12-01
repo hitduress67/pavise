@@ -56,13 +56,50 @@ unsafe extern "C" fn on_device_disconnected(_ctx: *mut c_void, _dev: *mut ACamer
     log::warn("camera device disconnected");
 }
 unsafe extern "C" fn on_device_error(_ctx: *mut c_void, _dev: *mut ACameraDevice, e: c_int) {
-    // 1 = CAMERA_ERROR_CAMERA_IN_USE, 2 = MAX_CAMERAS_IN_USE, 4 = CAMERA_DISABLED —
-    // a silent error callback is why "no frames" is so hard to diagnose otherwise.
+    // 1 = CAMERA_ERROR_CAMERA_IN_USE, 2 = MAX_CAMERAS_IN_USE, 3 = CAMERA_DISABLED,
+    // 4 = CAMERA_DISCONNECTED (NDK numbering differs from the Java constants, so name
+    // them from the value rather than assuming).
     CAMERA_LOST.store(true, Ordering::Release);
-    log::warn(&format!("camera device error code {}", e));
+    log::warn(&format!("camera device error code {} ({})", e, error_name(e)));
 }
-unsafe extern "C" fn on_session_state(_ctx: *mut c_void, _s: *mut ACameraCaptureSession) {
-    log::info("capture session state change");
+
+fn error_name(e: c_int) -> &'static str {
+    match e {
+        1 => "camera in use",
+        2 => "max cameras in use",
+        3 => "camera disabled by policy",
+        4 => "camera disconnected",
+        _ => "unknown",
+    }
+}
+
+/// Per-session state, handed to the camera as the callback context.
+///
+/// `createCaptureSession` is asynchronous: the session is not usable until `onReady`
+/// fires. Calling `setRepeatingRequest` before that is accepted by the emulator's HAL
+/// but rejected by real ones, which is exactly the difference between the two.
+struct SessionCtx {
+    ready: AtomicBool,
+    closed: AtomicBool,
+}
+
+unsafe extern "C" fn on_session_ready(ctx: *mut c_void, _s: *mut ACameraCaptureSession) {
+    if !ctx.is_null() {
+        (*(ctx as *mut SessionCtx)).ready.store(true, Ordering::Release);
+    }
+    log::info("capture session configured");
+    let _ = _s;
+}
+
+unsafe extern "C" fn on_session_closed(ctx: *mut c_void, _s: *mut ACameraCaptureSession) {
+    if !ctx.is_null() {
+        (*(ctx as *mut SessionCtx)).closed.store(true, Ordering::Release);
+    }
+    let _ = _s;
+}
+
+unsafe extern "C" fn on_session_active(_ctx: *mut c_void, _s: *mut ACameraCaptureSession) {
+    let _ = _s;
 }
 
 fn device_state_callbacks() -> ACameraDevice_StateCallbacks {
@@ -73,12 +110,12 @@ fn device_state_callbacks() -> ACameraDevice_StateCallbacks {
     }
 }
 
-fn session_state_callbacks() -> ACameraCaptureSession_stateCallbacks {
+fn session_state_callbacks(ctx: *mut c_void) -> ACameraCaptureSession_stateCallbacks {
     ACameraCaptureSession_stateCallbacks {
-        context: std::ptr::null_mut(),
-        onClosed: Some(on_session_state),
-        onReady: Some(on_session_state),
-        onActive: Some(on_session_state),
+        context: ctx,
+        onClosed: Some(on_session_closed),
+        onReady: Some(on_session_ready),
+        onActive: Some(on_session_active),
     }
 }
 
@@ -518,6 +555,9 @@ impl Recorder {
         if cams.is_empty() {
             return Err("no cameras reported by Camera2".into());
         }
+        // Everything from here on is mirrored to a file the Diagnostics screen can share,
+        // so a failure on someone else's phone is diagnosable without a cable.
+        log::set_file(dir.join("pavise.log"));
 
         let mut targets: Vec<(String, &'static str)> = Vec::new();
         if cfg.mode == "back" || cfg.mode == "both" {
@@ -767,6 +807,9 @@ struct Session {
     request: *mut ACaptureRequest,
     /// Kept so a rebuild after a preview change uses the same request template.
     template: ACameraDevice_request_template,
+    /// Callback context. Boxed so the address handed to the camera stays put; the
+    /// callbacks write `ready` when the session finishes configuring.
+    ctx: Box<SessionCtx>,
 }
 
 impl Session {
@@ -785,6 +828,10 @@ impl Session {
             session: std::ptr::null_mut(),
             request: std::ptr::null_mut(),
             template,
+            ctx: Box::new(SessionCtx {
+                ready: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+            }),
         };
 
         if ACaptureSessionOutputContainer_create(&mut s.container).0 != 0 {
@@ -816,10 +863,11 @@ impl Session {
             }
         }
 
-        let scb = session_state_callbacks();
+        let scb = session_state_callbacks(&mut *s.ctx as *mut SessionCtx as *mut c_void);
         if ACameraDevice_createCaptureSession(dev, s.container, &scb, &mut s.session).0 != 0
             || ACameraDevice_createCaptureRequest(dev, template, &mut s.request).0 != 0
         {
+            log::warn("createCaptureSession or createCaptureRequest was rejected");
             s.close();
             return None;
         }
@@ -839,16 +887,69 @@ impl Session {
         Some(s)
     }
 
+    /// Service the camera's looper until the session reports it is configured.
+    ///
+    /// The callbacks are dispatched on the thread that owns the looper, so this loop has
+    /// to poll it — sleeping instead would never let `onReady` run.
+    unsafe fn wait_ready(&self, ms: u64) -> bool {
+        if self.ctx.ready.load(Ordering::Acquire) {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < deadline {
+            ALooper_pollOnce(
+                20,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if self.ctx.ready.load(Ordering::Acquire) {
+                return true;
+            }
+            if CAMERA_LOST.load(Ordering::Acquire) {
+                return false;
+            }
+        }
+        false
+    }
+
     unsafe fn start_repeating(&mut self) -> i32 {
-        let mut seq: i32 = 0;
-        ACameraCaptureSession_setRepeatingRequest(
-            self.session,
-            std::ptr::null_mut(),
-            1,
-            &mut self.request,
-            &mut seq,
-        )
-        .0
+        // Waiting for onReady is not politeness: setRepeatingRequest on an unconfigured
+        // session returns INVALID_OPERATION on real hardware and the recording never
+        // starts, while the emulator HAL accepts it. Retry anyway, because a loaded
+        // device can take a moment longer than the wait above.
+        let ready = self.wait_ready(1500);
+        if !ready {
+            log::warn("capture session not configured after 1.5s — trying anyway");
+        }
+        let mut last = 0;
+        for attempt in 0..5 {
+            let mut seq: i32 = 0;
+            last = ACameraCaptureSession_setRepeatingRequest(
+                self.session,
+                std::ptr::null_mut(),
+                1,
+                &mut self.request,
+                &mut seq,
+            )
+            .0;
+            if last == 0 {
+                if attempt > 0 {
+                    log::info(&format!("setRepeatingRequest succeeded on attempt {}", attempt + 1));
+                }
+                return 0;
+            }
+            log::warn(&format!(
+                "setRepeatingRequest attempt {} rejected with status {}",
+                attempt + 1,
+                last
+            ));
+            if CAMERA_LOST.load(Ordering::Acquire) {
+                return last;
+            }
+            self.wait_ready(400);
+        }
+        last
     }
 
     unsafe fn rebuild(
@@ -968,9 +1069,23 @@ unsafe fn run_camera(
     // unusual native size refuse a 1080p surface-input encoder, and in `both` mode a
     // second full-res encoder is a real resource ask; degrading one stream is much
     // better than losing the recording.
-    let mut sizes = vec![(cfg.width, cfg.height)];
-    if cfg.width > 1280 || cfg.height > 720 {
-        sizes.push((1280, 720));
+    // Ask the camera what it can actually stream before asking it for a size. A HAL
+    // that does not advertise 1920x1080 fails configure outright — that is a silent
+    // "records nothing" on a real phone, and the emulator never reproduces it.
+    let supported = crate::cams::output_sizes(cam_id);
+    let mut sizes = vec![crate::cams::pick_size(cam_id, cfg.width, cfg.height)
+        .unwrap_or((cfg.width, cfg.height))];
+    // Second choice is 720p, then VGA: somewhere to land instead of recording silence.
+    for fallback in [(1280, 720), (640, 480)] {
+        if !sizes.contains(&fallback) && (supported.is_empty() || supported.contains(&fallback)) {
+            sizes.push(fallback);
+        }
+    }
+    if sizes[0] != (cfg.width, cfg.height) {
+        log::info(&format!(
+            "{} camera: {}x{} not advertised ({} sizes) — using {}x{} instead",
+            tag, cfg.width, cfg.height, supported.len(), sizes[0].0, sizes[0].1
+        ));
     }
 
     // Size first, then request template: an emulator HAL — and some OEM firmware —

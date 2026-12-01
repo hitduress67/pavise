@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.pavise.dashcam"
-    android:versionCode="14"
-    android:versionName="0.9.5">
+    android:versionCode="15"
+    android:versionName="0.10.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -53,7 +53,7 @@
             android:name=".IconArctic"
             android:targetActivity=".MainActivity"
             android:icon="@mipmap/ic_launcher_arctic"
-            android:label="@string/app_name_arctic"
+            android:label="@string/app_name"
             android:enabled="false"
             android:exported="true">
             <intent-filter>
@@ -66,7 +66,7 @@
             android:name=".IconArcticDark"
             android:targetActivity=".MainActivity"
             android:icon="@mipmap/ic_launcher_arctic_dark"
-            android:label="@string/app_name_arctic_dark"
+            android:label="@string/app_name"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
@@ -80,6 +80,19 @@
             android:exported="false"
             android:label="Settings"
             android:parentActivityName=".MainActivity" />
+
+        <activity
+            android:name=".RecordingsActivity"
+            android:exported="false"
+            android:label="Recordings"
+            android:parentActivityName=".MainActivity" />
+
+        <activity
+            android:name=".PlayerActivity"
+            android:exported="false"
+            android:label="Playback"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@android:style/Theme.Black.NoTitleBar" />
 
         <service
             android:name=".DashcamService"

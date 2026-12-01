@@ -45,6 +45,10 @@ public class DashcamService extends Service {
     public static volatile long startedAt = 0L;
     /** Set by the thermal watcher so the UI can explain why recording stopped. */
     public static volatile String thermalNote = "";
+    /** Set when sound was requested but the microphone could not be used. */
+    public static volatile String audioNote = "";
+    /** True when this session declared the microphone foreground-service type. */
+    private boolean useMic;
 
     private android.os.PowerManager.WakeLock wakeLock;
     private volatile boolean migrating;
@@ -70,13 +74,10 @@ public class DashcamService extends Service {
         if (ACTION_STOP.equals(action)) {
             // startForegroundService() obliges us to post a notification within ~5s
             // even when we are about to stop; skipping it throws RemoteServiceException.
-            startInForeground("Stopping");
+            startInForeground("Stopping", false);
             stopRecording();
             return START_NOT_STICKY;
         }
-
-        startInForeground("Loop buffer active");
-        acquireWakeLock();
 
         retention = intent != null ? intent.getIntExtra("retention", 15) : 15;
         String mode = intent != null ? intent.getStringExtra("mode") : "back";
@@ -86,6 +87,23 @@ public class DashcamService extends Service {
         int maxAge = intent != null ? intent.getIntExtra("max_age_days", 0) : 0;
         if (mode == null) mode = "back";
         if (lens == null) lens = "normal";
+
+        // Android 14 silences the microphone for a foreground service that did not declare
+        // the microphone type — a recording that looks perfect and is silent. Declaring it
+        // requires the permission at startForeground() time, so drop sound instead of
+        // crashing the service if it is missing.
+        boolean micOk = audio && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (audio && !micOk) {
+            audioNote = "Sound off — microphone permission was not granted";
+            Log.w(TAG, "RECORD_AUDIO missing: recording video only");
+        } else {
+            audioNote = "";
+        }
+        useMic = micOk;
+
+        startInForeground("Loop buffer active", micOk);
+        acquireWakeLock();
 
         File dir = Storage.writeDir(this);
         if (!dir.exists() && !dir.mkdirs()) {
@@ -136,7 +154,7 @@ public class DashcamService extends Service {
         super.onTaskRemoved(rootIntent);
     }
 
-    private void startInForeground(String text) {
+    private void startInForeground(String text, boolean withMic) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
             NotificationChannel ch = new NotificationChannel(
@@ -166,7 +184,17 @@ public class DashcamService extends Service {
                         android.R.drawable.ic_media_pause, "Stop", stopPi).build());
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, nb.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
+            int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+            if (withMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            }
+            try {
+                startForeground(NOTIF_ID, nb.build(), type);
+            } catch (Throwable t) {
+                // A device that refuses the microphone type must still record video.
+                Log.w(TAG, "foreground start with mic type failed: " + t);
+                startForeground(NOTIF_ID, nb.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
+            }
         } else {
             startForeground(NOTIF_ID, nb.build());
         }

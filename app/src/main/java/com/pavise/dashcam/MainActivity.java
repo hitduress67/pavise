@@ -34,7 +34,9 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
-    private TextView stateText, timerText, subText, errorText, primaryBtn, sensorsText, lockBtn;
+    private TextView stateText, timerText, subText, errorText, primaryBtn, sensorsText;
+    private TextView setupText, setupBtn, protectTitle, protectSub;
+    private LinearLayout setupCard;
     private View dot;
     private LinearLayout previewRow;
     private SurfaceView previewBack, previewFront;
@@ -55,9 +57,23 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences(Storage.PREFS, MODE_PRIVATE);
         IconSwitcher.heal(this);
         setContentView(build());
-        requestPerms();
+        Setup.request(this, prefs.getBoolean("audio", true));
         render();
         ui.post(tick);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(req, perms, results);
+        if (req == Setup.REQ_PERMS) {
+            render();
+            // Only pester for the battery exemption once the camera is usable — asking
+            // before permissions exist reads as noise and gets dismissed.
+            if (Setup.camera(this)) {
+                ui.postDelayed(() -> Setup.maybeAskBattery(this), 600);
+                ui.postDelayed(this::startPreviewEngine, 800);
+            }
+        }
     }
 
     private View build() {
@@ -78,6 +94,12 @@ public class MainActivity extends Activity {
         header.addView(mark, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
+        TextView recordingsLink = Ui.text(this, "Recordings", 12f, Ui.DIM);
+        recordingsLink.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
+        recordingsLink.setOnClickListener(v ->
+                startActivity(new Intent(this, RecordingsActivity.class)));
+        header.addView(recordingsLink);
+
         TextView settingsLink = Ui.text(this, "Settings", 12f, Ui.DIM);
         settingsLink.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8));
         settingsLink.setOnClickListener(v ->
@@ -87,6 +109,31 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         root.addView(new View(this), new LinearLayout.LayoutParams(1, Ui.dp(this, 14)));
+
+        // ---- setup: only visible while something is actually missing
+        setupCard = Ui.card(this);
+        setupText = Ui.text(this, "", 11f, Ui.AMBER);
+        setupText.setPadding(0, 0, 0, Ui.dp(this, 10));
+        setupCard.addView(setupText);
+        setupBtn = Ui.button(this, "Fix it", Ui.BG);
+        setupBtn.setBackground(Ui.round(Ui.AMBER, Ui.dp(this, 14)));
+        setupBtn.setOnClickListener(v -> {
+            if (!Setup.camera(this)
+                    && Setup.blocked(this, Manifest.permission.CAMERA)) {
+                Setup.openAppSettings(this);
+                Toast.makeText(this, "Turn on Camera for Pavise", Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (Setup.camera(this) && !Battery.isExempt(this)
+                    && Setup.missing(this, prefs.getBoolean("audio", true)).isEmpty()) {
+                Battery.requestExemption(this);
+                return;
+            }
+            Setup.request(this, prefs.getBoolean("audio", true));
+        });
+        setupCard.addView(setupBtn);
+        setupCard.setVisibility(View.GONE);
+        root.addView(setupCard);
 
         // ---- live preview (rear + front)
         previewRow = new LinearLayout(this);
@@ -154,14 +201,31 @@ public class MainActivity extends Activity {
         root.addView(primaryBtn, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 62)));
 
-        // Keep the clip that is being written — the manual version of the impact lock.
-        lockBtn = Ui.text(this, "Lock the current clip", 12f, Ui.ACCENT);
-        lockBtn.setGravity(Gravity.CENTER);
-        lockBtn.setOnClickListener(v -> lockNow());
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 40));
-        llp.topMargin = Ui.dp(this, 8);
-        root.addView(lockBtn, llp);
+        // Keeping a clip is the whole point of a dashcam, but "lock" means nothing to
+        // someone who has not thought about ring buffers — so say what it does.
+        LinearLayout protect = Ui.card(this);
+        protectTitle = Ui.text(this, "Protect the current video", 13f, Ui.TEXT);
+        protectTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        protect.addView(protectTitle);
+        protectSub = Ui.text(this,
+                "Pavise records in a loop and deletes the oldest footage. Tap to keep the"
+                        + " video being recorded now — it stays until you delete it.",
+                11f, Ui.DIM);
+        protectSub.setPadding(0, Ui.dp(this, 5), 0, 0);
+        protect.addView(protectSub);
+        protect.setOnClickListener(v -> lockNow());
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        plp.topMargin = Ui.dp(this, 10);
+        root.addView(protect, plp);
+
+        TextView snapshotBtn = Ui.text(this, "Save the last 5 minutes", 12f, Ui.ACCENT);
+        snapshotBtn.setGravity(Gravity.CENTER);
+        snapshotBtn.setOnClickListener(v -> snapshotRecent());
+        LinearLayout.LayoutParams slp2 = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 42));
+        slp2.topMargin = Ui.dp(this, 8);
+        root.addView(snapshotBtn, slp2);
 
         TextView foot = Ui.text(this, "Battery, storage, icon and timings live in Settings",
                 10f, Ui.DIM);
@@ -209,6 +273,14 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static boolean surfaceReady(SurfaceView v) {
+        if (v == null || v.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        SurfaceHolder h = v.getHolder();
+        return h != null && h.getSurface() != null && h.getSurface().isValid();
+    }
+
     /**
      * Live view while idle. Recording owns the cameras, so a preview-only engine
      * runs whenever nothing is being recorded — otherwise the previews would just
@@ -216,6 +288,11 @@ public class MainActivity extends Activity {
      */
     private void startPreviewEngine() {
         if (previewOn || startRequested || DashcamService.isRunning || !resumed || !hasCamera()) {
+            return;
+        }
+        // Opening a camera with no surface to draw on fails and then sits behind the
+        // throttle for four seconds of black rectangles. Wait for the view to exist.
+        if (!surfaceReady(previewBack) && !surfaceReady(previewFront)) {
             return;
         }
         long now = System.currentTimeMillis();
@@ -226,9 +303,11 @@ public class MainActivity extends Activity {
             cfg.put("mode", prefs.getString("mode", "back"));
             cfg.put("lens", prefs.getString("lens", "normal"));
             cfg.put("preview_only", true);
-            cfg.put("width", 1920);
-            cfg.put("height", 1080);
-            cfg.put("bitrate", 16000000);
+            // Match the SurfaceView's fixed buffer size. A capture session whose streams
+            // do not match the buffers behind them is rejected outright by real HALs.
+            cfg.put("width", 1280);
+            cfg.put("height", 720);
+            cfg.put("bitrate", 8_000_000);
             cfg.put("fps", 30);
             JSONObject r = new JSONObject(NativeBridge.nativeStartPreview(cfg.toString()));
             previewOn = r.optBoolean("ok", false);
@@ -268,25 +347,11 @@ public class MainActivity extends Activity {
     }
 
     private void requestPerms() {
-        List<String> need = new ArrayList<>();
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            need.add(Manifest.permission.CAMERA);
-        }
-        if (prefs.getBoolean("audio", true)
-                && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED) {
-            need.add(Manifest.permission.RECORD_AUDIO);
-        }
-        if (android.os.Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
-                != PackageManager.PERMISSION_GRANTED) {
-            need.add("android.permission.POST_NOTIFICATIONS");
-        }
-        if (!need.isEmpty()) requestPermissions(need.toArray(new String[0]), REQ_PERMS);
+        Setup.request(this, prefs.getBoolean("audio", true));
     }
 
     private boolean hasCamera() {
-        return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        return Setup.camera(this);
     }
 
     private void toggle() {
@@ -328,15 +393,33 @@ public class MainActivity extends Activity {
     /** Keep the segment being written plus the ones just before it. */
     private void lockNow() {
         if (!DashcamService.isRunning) {
-            Toast.makeText(this, "Nothing is recording yet", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Start recording first — then you can protect a video",
+                    Toast.LENGTH_SHORT).show();
             return;
         }
         try {
             NativeBridge.nativeProtectCurrent();
-            Toast.makeText(this, "Locked — this clip now survives the loop buffer",
+            Toast.makeText(this,
+                    "Protected — this video will not be deleted automatically",
                     Toast.LENGTH_LONG).show();
         } catch (Throwable t) {
-            Toast.makeText(this, "Could not lock the clip", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Could not protect the video", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void snapshotRecent() {
+        try {
+            int n = NativeBridge.nativeSnapshot(5);
+            String where = Storage.current(this).saf ? "your chosen folder"
+                    : "Saved, inside the recordings folder";
+            if (n <= 0) {
+                Toast.makeText(this, "Nothing to save yet", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Saved " + n + (n == 1 ? " clip to " : " clips to ") + where,
+                        Toast.LENGTH_LONG).show();
+            }
+        } catch (Throwable t) {
+            Toast.makeText(this, "Could not save: " + t, Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -345,16 +428,28 @@ public class MainActivity extends Activity {
         lastRunning = rec;
         applyPreviewVisibility();
 
+        boolean wantSound = prefs.getBoolean("audio", true);
+        String setupIssue = Setup.summary(this, wantSound);
+        if (setupIssue.isEmpty()) {
+            setupCard.setVisibility(View.GONE);
+        } else {
+            setupText.setText(setupIssue);
+            setupCard.setVisibility(View.VISIBLE);
+        }
+
         dot.setBackground(Ui.round(rec ? Ui.ACCENT : Ui.STROKE, Ui.dp(this, 6)));
         stateText.setText(rec ? "RECORDING" : "IDLE");
         stateText.setTextColor(rec ? Ui.ACCENT : Ui.DIM);
         primaryBtn.setText(rec ? "Stop recording" : "Start recording");
         primaryBtn.setBackground(Ui.round(rec ? Ui.ACCENT_DK : Ui.ACCENT, Ui.dp(this, 18)));
-        lockBtn.setAlpha(rec ? 1f : 0.4f);
+        protectTitle.setAlpha(rec ? 1f : 0.45f);
+        protectSub.setAlpha(rec ? 1f : 0.45f);
 
         String thermal = DashcamService.thermalNote;
+        String audioNote = DashcamService.audioNote;
         subText.setText("Keeping the last " + prefs.getInt("retention", 15) + " min"
                 + (prefs.getBoolean("audio", true) ? "  ·  sound on" : "")
+                + (audioNote.isEmpty() ? "" : "  ·  " + audioNote)
                 + (thermal.isEmpty() ? "" : "  ·  " + thermal));
     }
 

@@ -277,6 +277,20 @@ public class SettingsActivity extends Activity {
         look.addView(iconHint);
         root.addView(look);
 
+        // ---------- diagnostics
+        root.addView(Ui.sectionLabel(this, "DIAGNOSTICS"));
+        LinearLayout diag = Ui.card(this);
+        TextView diagBtn = Ui.button(this, "Run diagnostics", Ui.ACCENT);
+        diagBtn.setOnClickListener(v -> showDiagnostics());
+        diag.addView(diagBtn);
+        TextView diagHint = Ui.text(this,
+                "Permissions, battery state, engine status and the recording log in one place."
+                        + " If something does not work, this is what to send.",
+                10f, Ui.DIM);
+        diagHint.setPadding(0, Ui.dp(this, 10), 0, 0);
+        diag.addView(diagHint);
+        root.addView(diag);
+
         TextView ver = Ui.text(this, "Pavise " + version(), 10f, Ui.DIM);
         ver.setGravity(Gravity.CENTER);
         ver.setPadding(0, Ui.dp(this, 18), 0, 0);
@@ -284,6 +298,101 @@ public class SettingsActivity extends Activity {
 
         scroll.addView(root);
         return scroll;
+    }
+
+    /**
+     * One screen with everything needed to answer "why doesn't it work?".
+     *
+     * The native engine mirrors its log to a file in the recording directory, so the
+     * camera/encoder reasons travel with the report instead of needing adb.
+     */
+    private void showDiagnostics() {
+        final StringBuilder sb = new StringBuilder();
+        sb.append("Pavise ").append(version()).append('\n');
+        sb.append("Android ").append(android.os.Build.VERSION.RELEASE)
+                .append(" (API ").append(android.os.Build.VERSION.SDK_INT).append(")\n");
+        sb.append(android.os.Build.MANUFACTURER).append(' ')
+                .append(android.os.Build.MODEL).append("\n\n");
+
+        sb.append("Camera permission : ").append(Setup.camera(this) ? "granted" : "DENIED").append('\n');
+        sb.append("Microphone        : ").append(Setup.mic(this) ? "granted" : "DENIED").append('\n');
+        sb.append("Notifications     : ").append(Setup.notifications(this) ? "granted" : "DENIED").append('\n');
+        sb.append("Battery exemption : ").append(Battery.isExempt(this) ? "yes" : "NO").append('\n');
+        sb.append("Recording         : ").append(DashcamService.isRunning ? "running" : "idle").append('\n');
+        if (!DashcamService.audioNote.isEmpty()) {
+            sb.append("Audio note        : ").append(DashcamService.audioNote).append('\n');
+        }
+        if (!DashcamService.thermalNote.isEmpty()) {
+            sb.append("Thermal note      : ").append(DashcamService.thermalNote).append('\n');
+        }
+        sb.append("Profile           : ").append(prefs.getString("profile", "balanced")).append('\n');
+        sb.append("Cameras / lens    : ").append(prefs.getString("mode", "back"))
+                .append(" / ").append(prefs.getString("lens", "normal")).append('\n');
+
+        File dir = Storage.writeDir(this);
+        long freeMb = 0;
+        try {
+            android.os.StatFs st = new android.os.StatFs(dir.getAbsolutePath());
+            freeMb = st.getAvailableBytes() / (1024 * 1024);
+        } catch (Throwable ignored) {
+        }
+        sb.append("Saving to         : ").append(dir).append(" (").append(freeMb).append(" MB free)\n\n");
+
+        try {
+            sb.append("native version: ").append(NativeBridge.nativeVersion()).append('\n');
+        } catch (Throwable t) {
+            sb.append("native version: unavailable (").append(t).append(")\n");
+        }
+        try {
+            sb.append("engine status : ").append(NativeBridge.nativeStatus()).append("\n\n");
+        } catch (Throwable t) {
+            sb.append("engine status : unavailable (").append(t).append(")\n\n");
+        }
+
+        File log = new File(dir, "pavise.log");
+        sb.append("--- pavise.log ---\n").append(tail(log, 8000));
+
+        ScrollView scroll = new ScrollView(this);
+        TextView tv = Ui.mono(this, sb.toString(), 9f);
+        tv.setTextIsSelectable(true);
+        int p = Ui.dp(this, 14);
+        tv.setPadding(p, p, p, p);
+        scroll.addView(tv);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Diagnostics")
+                .setView(scroll)
+                .setPositiveButton("Close", null)
+                .setNeutralButton("Share", (d, w) -> shareDiagnostics(sb.toString(), log))
+                .show();
+    }
+
+    private static String tail(File f, int maxBytes) {
+        if (f == null || !f.isFile()) {
+            return "(no log yet — it is written while recording)\n";
+        }
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            long len = raf.length();
+            long from = Math.max(0, len - maxBytes);
+            raf.seek(from);
+            byte[] buf = new byte[(int) (len - from)];
+            raf.readFully(buf);
+            return new String(buf, "UTF-8");
+        } catch (Throwable t) {
+            return "(could not read the log: " + t + ")\n";
+        }
+    }
+
+    private void shareDiagnostics(String body, File log) {
+        try {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_SUBJECT, "Pavise diagnostics");
+            i.putExtra(Intent.EXTRA_TEXT, body);
+            startActivity(Intent.createChooser(i, "Send diagnostics"));
+        } catch (Throwable t) {
+            Toast.makeText(this, "Could not share: " + t, Toast.LENGTH_SHORT).show();
+        }
     }
 
     private static int segIndex(String value, String[] order) {
@@ -322,7 +431,7 @@ public class SettingsActivity extends Activity {
         try {
             return NativeBridge.nativeVersion();
         } catch (Throwable t) {
-            return "0.9.5";
+            return "0.10.0";
         }
     }
 

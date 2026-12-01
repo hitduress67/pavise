@@ -110,6 +110,13 @@ SIZE=$(adb shell du -sk "$DIR" 2>/dev/null | awk '{print $1}' || echo 0)
 echo "mp4 files visible to shell: ${COUNT:-unknown}, directory size: ${SIZE:-unknown} kB"
 
 FAIL=0
+# The live preview is a separate engine; if it never starts, the user sees two black
+# rectangles, which is one of the things that made the app look broken on a phone.
+PREVIEW=$(cat pavise-*.txt 2>/dev/null | grep -c "engine start.*preview=true" || true)
+echo "preview engines started: ${PREVIEW:-0}"
+if [ "${PREVIEW:-0}" -lt 1 ]; then
+  echo "WARN: no preview-only engine started on this image (preview may be unavailable)"
+fi
 if [ "${STARTED:-0}" -lt 1 ]; then
   echo "FAIL: no recording engine started — see logcat-recording.txt / pavise-recording.txt"
   FAIL=1

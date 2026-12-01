@@ -114,6 +114,100 @@ pub fn enumerate() -> Vec<CamInfo> {
     out
 }
 
+// --- supported stream sizes ------------------------------------------------
+// ACAMERA_SCALER is section 13, so its tags start at 0x000D0000; the stream
+// configuration list is +10 (NdkCameraMetadataTags.h).
+const TAG_SCALER_STREAM_CONFIGS: u32 = 0x000D_000A;
+const FORMAT_IMPLEMENTATION_DEFINED: i32 = 0x22; // what a Surface / encoder input uses
+const FORMAT_YUV_420_888: i32 = 0x23;
+
+/// The stream-configuration entry is int32[n*4] of (format, width, height, isInput),
+/// so unlike the other tags it is routinely longer than the 64 values `i32s` accepts.
+unsafe fn stream_configs(md: *mut ACameraMetadata) -> Vec<i32> {
+    if md.is_null() {
+        return Vec::new();
+    }
+    let mut e: ACameraMetadata_const_entry = std::mem::zeroed();
+    if ACameraMetadata_getConstEntry(md, TAG_SCALER_STREAM_CONFIGS, &mut e).0 != 0
+        || e.data.i32_.is_null()
+        || e.count < 4
+    {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts(e.data.i32_, e.count as usize).to_vec()
+}
+
+/// Surface output sizes the camera advertises, largest first.
+///
+/// Requesting a size a camera does not advertise makes `createCaptureSession` fail, and
+/// the recorder then produces nothing at all — which is what a phone does and an
+/// emulator, whose virtual camera says yes to everything, never does.
+pub fn output_sizes(cam_id: &str) -> Vec<(i32, i32)> {
+    let mut sizes: Vec<(i32, i32)> = Vec::new();
+    unsafe {
+        let mgr = ACameraManager_create();
+        if mgr.is_null() {
+            return sizes;
+        }
+        let cid = match std::ffi::CString::new(cam_id) {
+            Ok(c) => c,
+            Err(_) => {
+                ACameraManager_delete(mgr);
+                return sizes;
+            }
+        };
+        let mut md: *mut ACameraMetadata = std::ptr::null_mut();
+        if ACameraManager_getCameraCharacteristics(mgr, cid.as_ptr(), &mut md).0 == 0
+            && !md.is_null()
+        {
+            let cfg = stream_configs(md);
+            for want in [FORMAT_IMPLEMENTATION_DEFINED, FORMAT_YUV_420_888] {
+                for q in cfg.chunks(4) {
+                    // q[3] == 0 means an output configuration; 1 is a reprocess input.
+                    if q.len() < 4 || q[0] != want || q[3] != 0 {
+                        continue;
+                    }
+                    let (w, h) = (q[1], q[2]);
+                    if w > 0 && h > 0 && !sizes.contains(&(w, h)) {
+                        sizes.push((w, h));
+                    }
+                }
+                if !sizes.is_empty() {
+                    break;
+                }
+            }
+            ACameraMetadata_free(md);
+        }
+        ACameraManager_delete(mgr);
+    }
+    sizes.sort_by_key(|s| -(s.0 as i64 * s.1 as i64));
+    sizes
+}
+
+/// Closest supported size at or below the request, preferring the same aspect ratio.
+/// `None` when the camera advertises nothing, so callers can keep their own default.
+pub fn pick_size(cam_id: &str, want_w: i32, want_h: i32) -> Option<(i32, i32)> {
+    let sizes = output_sizes(cam_id);
+    if sizes.is_empty() {
+        return None;
+    }
+    if sizes.contains(&(want_w, want_h)) {
+        return Some((want_w, want_h));
+    }
+    let want_area = want_w as i64 * want_h as i64;
+    let want_ar = want_w as f32 / want_h as f32;
+    let same_ar: Vec<(i32, i32)> = sizes
+        .iter()
+        .copied()
+        .filter(|s| ((s.0 as f32 / s.1 as f32) - want_ar).abs() < 0.02)
+        .collect();
+    let pool: &[(i32, i32)] = if same_ar.is_empty() { &sizes } else { &same_ar };
+    pool.iter()
+        .copied()
+        .find(|s| (s.0 as i64 * s.1 as i64) <= want_area)
+        .or_else(|| pool.last().copied())
+}
+
 /// Choose one camera for `facing`, given a lens preference.
 ///
 /// `wide`  -> smallest focal length (ultra-wide on the S23 FE).

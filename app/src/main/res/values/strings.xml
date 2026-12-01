@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- One name for the app, whatever launcher icon is chosen. Every activity-alias in
+         the manifest points at this string: giving them their own labels renamed the app
+         on the home screen whenever the icon changed, which is not a decision an icon
+         setting should make. -->
     <string name="app_name">Pavise</string>
-    <string name="app_name_arctic">Pavise Line</string>
-    <string name="app_name_arctic_dark">Pavise Line Dark</string>
 </resources>

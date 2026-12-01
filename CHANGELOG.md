@@ -3,6 +3,54 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.10.0 — the app explains itself
+
+Everything here came from using it on a phone, which is the only place some of these
+failures appear.
+
+**Fixed**
+
+- **Changing the launcher icon no longer renames the app.** The three icon aliases each
+  carried their own label (`Pavise`, `Pavise Line`, `Pavise Line Dark`), so picking an icon
+  changed the name on the home screen. All three use the app name now.
+- **Recording could fail entirely on a real phone.** `createCaptureSession` is asynchronous,
+  and the code called `setRepeatingRequest` immediately afterwards. The emulator's HAL
+  accepts that; a real one rejects it with INVALID_OPERATION, so nothing was recorded. The
+  engine now waits for `onReady` and retries.
+- **Stream sizes are checked against the camera first.** The engine reads
+  `ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS` and picks the closest supported size,
+  falling back to 720p then VGA. Demanding 1920x1080 from a HAL that does not advertise it
+  fails at configure time and records nothing.
+- **Sound on Android 14.** A foreground service that does not declare the microphone type
+  has its microphone silenced, and this one declared only `camera`. It now asks for
+  `camera|microphone` when sound is on and the permission exists, falls back to video-only
+  if the platform refuses, and says so in the status line instead of recording silence.
+- **Preview.** It no longer opens a camera before its view exists (that failure then sat
+  behind the four-second throttle, leaving two black rectangles), and the requested stream
+  size now matches the SurfaceView's buffers.
+- Camera and session errors are logged with their codes and names rather than swallowed.
+
+**Added**
+
+- **Recordings browser** — every clip with its date, camera, size and duration; play in the
+  app, share, or delete. Protected clips are badged. Served through the existing provider,
+  so it needs no storage permission.
+- **First-run setup** — camera, microphone and notification permissions shown with their
+  real state on the main screen, one tap to fix, and a route to app settings when a
+  permission was denied for good.
+- **The battery exemption is requested on first launch**, with an explanation, instead of
+  being buried in Settings.
+- **Diagnostics** — permissions, battery state, quality profile, storage, engine status and
+  the native log, shareable in one tap. The engine now mirrors its log to `pavise.log` in
+  the recording folder, so "it doesn't work" is answerable without a cable.
+- **Save the last 5 minutes** on the main screen; the snapshot function was only reachable
+  from Settings.
+
+**Changed**
+
+- "Lock the current clip" is now **"Protect the current video"**, with a sentence explaining
+  what it does: the loop deletes old footage, protecting keeps the video being recorded.
+
 ## 0.9.5 — the first segment carries sound
 
 - **Fixed: every segment was written video-only.** The 8 s frame probe introduced in 0.9.3
