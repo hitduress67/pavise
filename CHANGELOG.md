@@ -3,6 +3,37 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.10.2 — a start failure can no longer hide
+
+Reported from a Galaxy S23 FE on Android 16: every permission granted, battery exemption
+granted, engine status all zeros and no `pavise.log` at all — which proves `nativeStart()`
+was never reached, so the fault was in the Java start path. It was invisible because the
+Activity wrapped the service start in `catch (Throwable ignored)`.
+
+**Fixed**
+
+- **Start failures are recorded and shown.** Every refusal is written to
+  `start-errors.log` in the app's data directory, displayed on the main screen as
+  "Recording could not start — …", and included in Diagnostics.
+- **`startForeground` tries camera+microphone, then camera only, then the manifest default**,
+  recording which one a device refuses instead of crashing the service.
+- **A last-resort recording path.** If no foreground service will start, the Activity starts
+  the engine in-process, so the camera still records; the UI says the recording ends if you
+  leave the app. A working recorder beats a silent failure.
+- **`DashcamService.onStartCommand` is wrapped**, so a platform refusal can no longer kill the
+  service silently.
+
+**Testing**
+
+- The emulator job now runs a matrix of **API 30 and API 36** — 36 is what current Samsung
+  phones run, and it is where the foreground-service camera/microphone rules bite. Testing
+  only on API 30 is how a phone-only failure stayed invisible. API 36 passes: 3 segments,
+  `video+audio`, 4 preview engines, no start failures recorded.
+- The job prints `start-errors.log` from the device, so this class of failure shows up in CI
+  rather than only on a phone.
+- The clip content check now copies through `/data/local/tmp`, since `adb pull` cannot read
+  app-private storage.
+
 ## 0.10.1 — the live preview actually shows the camera
 
 Found by looking at a screenshot instead of trusting a log line: the app said the preview

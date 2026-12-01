@@ -134,9 +134,15 @@ say "pull a clip and look at what is actually in it"
 # `adb root` works on the google_apis system images; without it this check is skipped
 # rather than silently passing.
 adb root >/dev/null 2>&1 && sleep 3
+# Copy through /data/local/tmp: adb pull cannot read app-private storage, but root can
+# copy the file somewhere the shell user is allowed to read.
 NEW=$(adb shell "ls -t $DIR/*.mp4 2>/dev/null | head -1" 2>/dev/null | tr -d '\r' || true)
 CLIP_OK=0
-if [ -n "${NEW:-}" ] && adb pull "$NEW" clip.mp4 >/dev/null 2>&1; then
+if [ -n "${NEW:-}" ]; then
+  adb shell "cp '$NEW' /data/local/tmp/clip.mp4 && chmod 644 /data/local/tmp/clip.mp4" \
+    >/dev/null 2>&1 || true
+fi
+if adb pull /data/local/tmp/clip.mp4 clip.mp4 >/dev/null 2>&1 && [ -s clip.mp4 ]; then
   CLIP_OK=1
   if command -v ffprobe >/dev/null 2>&1; then
     STREAMS=$(ffprobe -v error -show_entries stream=codec_type -of csv=p=0 clip.mp4 2>/dev/null | tr '\n' '+' || true)
@@ -150,7 +156,7 @@ if [ -n "${NEW:-}" ] && adb pull "$NEW" clip.mp4 >/dev/null 2>&1; then
     echo "clip brightness:     ${LUMA:-unknown}"
   fi
 else
-  echo "clip: could not be pulled (adb root unavailable) — skipping content check"
+  echo "clip: could not be pulled — content check skipped (this is not a pass)"
 fi
 
 say "assertions"
