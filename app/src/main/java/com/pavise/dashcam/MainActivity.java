@@ -984,9 +984,11 @@ public class MainActivity extends Activity {
 
         String thermal = DashcamService.thermalNote;
         String audioNote = DashcamService.audioNote;
+        String parkingNote = DashcamService.parkingNote;
         subText.setText("Keeping the last " + prefs.getInt("retention", 15) + " min"
                 + (prefs.getBoolean("audio", true) ? "  ·  sound on" : "")
                 + (audioNote.isEmpty() ? "" : "  ·  " + audioNote)
+                + (parkingNote.isEmpty() ? "" : "  ·  " + parkingNote)
                 + (thermal.isEmpty() ? "" : "  ·  " + thermal));
     }
 
