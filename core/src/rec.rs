@@ -145,6 +145,10 @@ pub struct Cfg {
     pub max_age_days: u32,
     /// Open the cameras for a live view only: no encoder, no files.
     pub preview_only: bool,
+    /// Burn the date/time into the recorded frames. Stage 1 (this patch):
+    /// setting + bitmap plumbing only. The EGL compositing pass that draws
+    /// it into the encoder surface is Stage 2 — see core/src/overlay.rs.
+    pub timestamp_overlay: bool,
 }
 
 impl Cfg {
@@ -163,6 +167,10 @@ impl Cfg {
             max_age_days: g("max_age_days", 0).clamp(0, 3650) as u32,
             preview_only: v
                 .get("preview_only")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            timestamp_overlay: v
+                .get("timestamp_overlay")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false),
         }
@@ -662,12 +670,13 @@ impl Recorder {
         stats.running.store(true, Ordering::Release);
 
         log::info(&format!(
-            "engine start: mode={} lens={} seg={}s retention={}min preview={} out={}",
+            "engine start: mode={} lens={} seg={}s retention={}min preview={} timestamp={} out={}",
             cfg.mode,
             cfg.lens,
             cfg.segment_seconds,
             cfg.retention_minutes,
             cfg.preview_only,
+            cfg.timestamp_overlay,
             dir.display()
         ));
         for (id, tag) in &targets {
