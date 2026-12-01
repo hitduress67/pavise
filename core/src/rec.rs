@@ -93,7 +93,13 @@ unsafe extern "C" fn on_session_ready(ctx: *mut c_void, _s: *mut ACameraCaptureS
 
 unsafe extern "C" fn on_session_closed(ctx: *mut c_void, _s: *mut ACameraCaptureSession) {
     if !ctx.is_null() {
-        (*(ctx as *mut SessionCtx)).closed.store(true, Ordering::Release);
+        let c = &*(ctx as *mut SessionCtx);
+        c.closed.store(true, Ordering::Release);
+        // A session that closes before it was ever ready is a configure failure, and it
+        // used to look exactly like a healthy session that produced no frames.
+        if !c.ready.load(Ordering::Acquire) {
+            log::warn("capture session closed before it was configured — configure failed");
+        }
     }
     let _ = _s;
 }
@@ -1088,6 +1094,22 @@ unsafe fn run_camera(
 
     // --- preview-only: no encoder, no files, just a live view ----------
     if cfg.preview_only {
+        // Align the SurfaceView's buffer with a size this camera actually advertises. A
+        // window whose geometry the HAL does not support is the difference between a live
+        // view and a rectangle of the background colour.
+        let win = preview.current() as *mut ANativeWindow;
+        if !win.is_null() {
+            if let Some((w, h)) = crate::cams::pick_size(cam_id, cfg.width, cfg.height) {
+                let fmt = ANativeWindow_getFormat(win);
+                let r = ANativeWindow_setBuffersGeometry(win, w, h, if fmt <= 0 { 0 } else { fmt });
+                if (w, h) != (cfg.width, cfg.height) || r != 0 {
+                    log::info(&format!(
+                        "preview window geometry {}x{} (requested {}x{}, format {}, status {})",
+                        w, h, cfg.width, cfg.height, fmt, r
+                    ));
+                }
+            }
+        }
         // The Activity attaches its surface before starting the engine, so the dirty flag
         // is already set. Consume it here or the brand-new session is torn down and
         // rebuilt in the first loop iteration, which on a real HAL costs a frame or two
