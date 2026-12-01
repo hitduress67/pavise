@@ -873,6 +873,7 @@ public class MainActivity extends Activity {
         cfg.put("bitrate", br);
         cfg.put("fps", fps);
         cfg.put("audio", prefs.getBoolean("audio", true));
+        cfg.put("dual_audio", prefs.getBoolean("dual_audio", false));
         cfg.put("max_age_days", prefs.getInt("max_age_days", 0));
         return cfg;
     }

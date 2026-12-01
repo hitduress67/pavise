@@ -182,6 +182,10 @@ pub struct Cfg {
     pub bitrate: i32,
     pub fps: i32,
     pub audio: bool,
+    /// Record sound into the front file too in `both` mode (shared mic,
+    /// second AAC encoder). Opt-in, default off: the power gate (PR #5)
+    /// keeps it off until the battery cost is measured at <=~5%.
+    pub dual_audio: bool,
     /// 0 = keep until the ring evicts it.
     pub max_age_days: u32,
     /// Open the cameras for a live view only: no encoder, no files.
@@ -205,6 +209,10 @@ impl Cfg {
             bitrate: g("bitrate", 16_000_000) as i32,
             fps: g("fps", 30) as i32,
             audio: v.get("audio").and_then(|x| x.as_bool()).unwrap_or(true),
+            dual_audio: v
+                .get("dual_audio")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
             max_age_days: g("max_age_days", 0).clamp(0, 3650) as u32,
             preview_only: v
                 .get("preview_only")
@@ -803,12 +811,15 @@ impl Recorder {
         let stop = Arc::new(AtomicBool::new(false));
         CAMERA_LOST.store(false, Ordering::Release);
 
-        // Dual audio, Stage 2: one mic, two encoders. In `both` mode a
-        // dedicated capture thread owns the single AAudio stream and pushes
-        // PCM into the fan-out; both camera threads own only an AAC encoder
+        // Dual audio, Stage 2: one mic, two encoders. When it is on
+        // (`both` mode + sound on + the opt-in toggle), a dedicated
+        // capture thread owns the single AAudio stream and pushes PCM
+        // into the fan-out; both camera threads own only an AAC encoder
         // and rendezvous on the priming barrier before their first segment.
         // Single-camera mode is unchanged: direct capture, no fan-out.
-        let dual_audio = cfg.mode == "both" && cfg.audio;
+        // Power gate (PR #5): the decision lives in audio.rs so the host
+        // tests cover it; rec.rs only applies it.
+        let dual_audio = crate::audio::dual_audio_enabled(&cfg.mode, cfg.audio, cfg.dual_audio);
         let audio_fanout: Option<Arc<crate::audio::AudioFanout>> = if dual_audio {
             log::info("dual audio: fan-out created, one mic feeding two AAC encoders");
             Some(Arc::new(crate::audio::AudioFanout::new()))
@@ -858,13 +869,14 @@ impl Recorder {
         stats.running.store(true, Ordering::Release);
 
         log::info(&format!(
-            "engine start: mode={} lens={} seg={}s retention={}min preview={} timestamp={} out={}",
+            "engine start: mode={} lens={} seg={}s retention={}min preview={} timestamp={} dual_audio={} out={}",
             cfg.mode,
             cfg.lens,
             cfg.segment_seconds,
             cfg.retention_minutes,
             cfg.preview_only,
             cfg.timestamp_overlay,
+            dual_audio,
             dir.display()
         ));
         for (id, tag) in &targets {
@@ -885,11 +897,17 @@ impl Recorder {
             // One mic per device: in `both` mode the capture thread owns the
             // single AAudio stream; both camera threads own only an AAC
             // encoder fed from the fan-out. Never open a second stream.
-            let want_audio = cfg.audio;
+            // Stage 1 fallback when dual audio is off: only the rear thread
+            // records sound, exactly as before this PR — the front file is
+            // video-only and no second AAudio stream is ever opened.
+            let want_audio = crate::audio::camera_wants_audio(cfg.audio, dual_audio, tag);
             let fanout = audio_fanout.clone();
             let prime_barrier = audio_barrier.clone();
             if cfg.audio && tag == "front" && fanout.is_some() {
                 log::info("front camera: audio from shared mic (dual audio)");
+            }
+            if cfg.audio && tag == "front" && fanout.is_none() {
+                log::info("front camera: video-only (dual audio off — rear file carries the sound)");
             }
             handles.push(std::thread::spawn(move || {
                 let r = unsafe {

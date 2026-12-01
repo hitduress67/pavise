@@ -27,6 +27,23 @@ pub const FANOUT_CAPACITY_BYTES: usize = 1 << 20;
 /// Mono s16: one frame is one 2-byte sample, so a byte cursor is frames by / 2.
 pub const FANOUT_BYTES_PER_FRAME: usize = 2;
 
+/// Dual-audio power gate (PR #5): whether the shared-mic fan-out runs at
+/// all. Dual audio is opt-in — the Settings toggle, default off — until the
+/// 10-minute battery comparison on the S23 FE shows <=~5% extra draw.
+/// Until that measurement lands, `both` mode behaves exactly as Stage 1:
+/// the rear file carries the only audio track.
+pub fn dual_audio_enabled(mode: &str, audio: bool, dual_audio_opt_in: bool) -> bool {
+    mode == "both" && audio && dual_audio_opt_in
+}
+
+/// Whether this camera thread records an audio track. The front camera
+/// only ever has audio when dual audio is on; with it off, `both` mode
+/// falls back to Stage 1 (rear file carries the only audio track, front
+/// file is video-only, no second AAudio stream is ever opened).
+pub fn camera_wants_audio(audio: bool, dual_audio: bool, tag: &str) -> bool {
+    audio && (dual_audio || tag != "front")
+}
+
 struct FanoutInner {
     /// Bytes held, oldest first. `base` is the absolute position of the
     /// first byte in `buf`; `total` is the absolute position one past
@@ -187,5 +204,30 @@ mod tests {
         assert!(pcm.is_empty());
         assert_eq!(frame, 0);
         assert_eq!(c, 0);
+    }
+
+    #[test]
+    fn dual_audio_gate_is_opt_in() {
+        // Default-off: both + audio on but no opt-in means no fan-out.
+        assert!(!dual_audio_enabled("both", true, false));
+        assert!(dual_audio_enabled("both", true, true));
+        // Single-camera mode never fans out, even opted in.
+        assert!(!dual_audio_enabled("back", true, true));
+        assert!(!dual_audio_enabled("front", true, true));
+        // Sound off means no fan-out either way.
+        assert!(!dual_audio_enabled("both", false, true));
+    }
+
+    #[test]
+    fn front_camera_audio_needs_dual_audio() {
+        // Stage 1 fallback: rear carries the only audio track.
+        assert!(camera_wants_audio(true, false, "back"));
+        assert!(!camera_wants_audio(true, false, "front"));
+        // Opted in: both cameras get a track.
+        assert!(camera_wants_audio(true, true, "back"));
+        assert!(camera_wants_audio(true, true, "front"));
+        // Sound off: nobody gets audio.
+        assert!(!camera_wants_audio(false, true, "back"));
+        assert!(!camera_wants_audio(false, true, "front"));
     }
 }

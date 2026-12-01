@@ -109,6 +109,19 @@ public class SettingsActivity extends Activity {
                 i -> prefs.edit().putBoolean("audio", i == 0).apply());
         addTop(rec, segAudio, 8);
 
+        TextView dualLabel = Ui.fieldLabel(this, "Dual audio (both cameras)");
+        dualLabel.setPadding(0, Ui.dp(this, 14), 0, 0);
+        rec.addView(dualLabel);
+        Ui.Segmented segDual = new Ui.Segmented(this, new String[]{"Off", "On"},
+                prefs.getBoolean("dual_audio", false) ? 1 : 0,
+                i -> prefs.edit().putBoolean("dual_audio", i == 1).apply());
+        addTop(rec, segDual, 8);
+        TextView dualHint = Ui.text(this,
+                "Records sound into the front camera's file as well as the rear one, in both-camera mode. Off by default until the battery cost is measured; takes effect on the next recording.",
+                10f, Ui.DIM);
+        dualHint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        rec.addView(dualHint);
+
         TextView tsLabel = Ui.fieldLabel(this, "Timestamp on video");
         tsLabel.setPadding(0, Ui.dp(this, 14), 0, 0);
         rec.addView(tsLabel);
