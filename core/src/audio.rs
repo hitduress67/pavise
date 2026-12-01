@@ -24,6 +24,9 @@ use std::sync::Mutex;
 /// oldest byte still held and the loss is counted, never hidden.
 pub const FANOUT_CAPACITY_BYTES: usize = 1 << 20;
 
+/// Mono s16: one frame is one 2-byte sample, so a byte cursor is frames by / 2.
+pub const FANOUT_BYTES_PER_FRAME: usize = 2;
+
 struct FanoutInner {
     /// Bytes held, oldest first. `base` is the absolute position of the
     /// first byte in `buf`; `total` is the absolute position one past
@@ -86,6 +89,21 @@ impl AudioFanout {
         out
     }
 
+    /// Like `read`, plus the absolute frame number of the first byte
+    /// returned — the shared sample counter both AAC encoders stamp
+    /// their packets from, so the two files cannot drift apart.
+    /// A resynced (stale) cursor reports the frame of the bytes actually
+    /// returned, not the cursor the caller asked for.
+    pub fn read_with_frame(&self, cursor: &mut u64) -> (Vec<u8>, i64) {
+        let pcm = self.read(cursor);
+        let first_byte = if pcm.is_empty() {
+            *cursor
+        } else {
+            *cursor - pcm.len() as u64
+        };
+        (pcm, (first_byte / FANOUT_BYTES_PER_FRAME as u64) as i64)
+    }
+
     /// Bytes dropped for slow consumers, across all consumers.
     pub fn dropped(&self) -> u64 {
         self.inner
@@ -120,6 +138,21 @@ mod tests {
         f.push(&[30]);
         assert_eq!(f.read(&mut a), vec![30]);
         assert_eq!(f.read(&mut b), vec![30]);
+    }
+
+    #[test]
+    fn two_cursors_share_one_sample_counter() {
+        let f = AudioFanout::new();
+        let mut a = 0u64;
+        let mut b = 0u64;
+        f.push(&[0u8; 2048]); // 1024 frames
+        let (_, fa) = f.read_with_frame(&mut a);
+        assert_eq!(fa, 0);
+        f.push(&[0u8; 2048]);
+        let (_, fb) = f.read_with_frame(&mut b);
+        assert_eq!(fb, 0); // b reads from the start: same counter
+        let (_, fa2) = f.read_with_frame(&mut a);
+        assert_eq!(fa2, 1024);
     }
 
     #[test]
