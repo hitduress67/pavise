@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="512" height="512">
+  <!-- Pavise Logo C — monochrome / themed variant. Solid rust shield, white aperture cut-out, transparent background. -->
+  <polygon points="145,165 855,165 855,615 701,775 500,855 299,775 145,615" fill="#E2622B"/>
+  <circle cx="500" cy="455" r="175" fill="#FFFFFF"/>
+  <circle cx="500" cy="455" r="141" fill="#E2622B"/>
+  <polygon points="573.3,455.0 536.6,518.5 463.4,518.5 426.7,455.0 463.3,391.5 536.6,391.5" fill="#FFFFFF"/>
+</svg>

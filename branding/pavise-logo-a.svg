@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="512" height="512">
+  <!-- Pavise Logo A — primary. Solid rust shield, bone aperture ring + hexagonal pupil, charcoal tile. -->
+  <!-- One geometry for all variants: shield (145,165) (855,165) (855,615) (701,775) (500,855) (299,775) (145,615); aperture centre (500,455), ring r 175, stroke 34. -->
+  <!-- Generated from scripts/make_icons.py geometry; regenerate PNGs with: python3 scripts/make_icons.py -->
+  <rect width="1000" height="1000" fill="#12100F"/>
+  <polygon points="145,165 855,165 855,615 701,775 500,855 299,775 145,615" fill="#E2622B"/>
+  <circle cx="500" cy="455" r="175" fill="#EDE8E4"/>
+  <circle cx="500" cy="455" r="141" fill="#E2622B"/>
+  <polygon points="573.3,455.0 536.6,518.5 463.4,518.5 426.7,455.0 463.3,391.5 536.6,391.5" fill="#EDE8E4"/>
+</svg>
