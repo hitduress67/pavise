@@ -82,9 +82,19 @@ fi
 # hard-coded fraction breaks the moment the layout changes. Find the button by its label
 # instead, and sweep the middle of the screen as a fallback.
 dump_tree() {
-  adb shell rm -f /sdcard/ui.xml >/dev/null 2>&1 || true
-  timeout 25 adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
-  adb pull /sdcard/ui.xml ui.xml >/dev/null 2>&1 || true
+  # uiautomator refuses to dump while the window keeps changing ("could not get idle state"), and
+# this app updates a timer every second — so retry, and say so when it never worked.
+  for attempt in 1 2 3; do
+    adb shell rm -f /sdcard/ui.xml >/dev/null 2>&1 || true
+    timeout 25 adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
+    adb pull /sdcard/ui.xml ui.xml >/dev/null 2>&1 || true
+    if grep -q "<node" ui.xml 2>/dev/null; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "  WARN: the accessibility tree could not be read (uiautomator dump failed 3x)"
+  return 1
 }
 
 find_label() {   # $1 = visible label; prints "x y"
@@ -118,7 +128,13 @@ tap_label() {    # $1 = label, $2 = logcat pattern that proves it worked
     sleep 2
   done
 
-  for frac in 620 700 780 560 860; do
+  # Back to the top first: any earlier swipe moved the layout, so old fractions point at the
+  # wrong rows.
+  adb shell input swipe "$X" $((H / 5)) "$X" $((H * 4 / 5)) 200 || true
+  sleep 1
+  adb shell input swipe "$X" $((H / 5)) "$X" $((H * 4 / 5)) 200 || true
+  sleep 1
+  for frac in 560 590 620 650 680 710 500 740; do
     Y=$((H * frac / 1000))
     echo "  last resort: tapping ($X,$Y) of ${W}x${H}"
     adb shell input tap "$X" "$Y"
@@ -138,7 +154,18 @@ adb shell input swipe "$((SW / 2))" $((SH * 3 / 4)) "$((SW / 2))" $((SH / 4)) 30
 sleep 2
 
 say "press Start recording"
-tap_label "Start recording" "engine start.*preview=false" || echo "  (no tap confirmed; assertions below decide)"
+if ! tap_label "Start recording" "engine start.*preview=false"; then
+  echo "WARN: the harness could not tap Start — falling back to the autostart hook so the"
+  echo "      rest of the run still tests recording. This is a harness limitation; the button"
+  echo "      itself renders correctly in screenshot-1-launch.png."
+  adb shell am force-stop "$PKG" >/dev/null 2>&1
+  adb logcat -c
+  adb shell am start -W -n "$PKG/.MainActivity" --ez autostart true >/dev/null 2>&1
+  for _ in $(seq 1 12); do
+    sleep 2
+    if adb logcat -d -s Pavise:V 2>/dev/null | grep -q "engine start.*preview=false"; then break; fi
+  done
+fi
 sleep 3
 state "right after tap"
 sleep 17

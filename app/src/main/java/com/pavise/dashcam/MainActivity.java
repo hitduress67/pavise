@@ -75,6 +75,11 @@ public class MainActivity extends Activity {
         if (getIntent() != null && getIntent().getBooleanExtra("software_preview", false)) {
             useSoftPreview = true;
         }
+        // Test hook: lets CI start recording through the same code path the button uses when
+        // tapping by coordinates is not reliable on a headless emulator.
+        if (getIntent() != null && getIntent().getBooleanExtra("autostart", false)) {
+            ui.postDelayed(this::toggle, 1200);
+        }
         IconSwitcher.heal(this);
         setContentView(build());
         Setup.request(this, prefs.getBoolean("audio", true));
