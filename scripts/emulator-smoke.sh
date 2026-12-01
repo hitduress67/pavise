@@ -258,9 +258,14 @@ if ! echo "$TRACKS" | grep -q "video+audio"; then
     FAIL=1
   fi
 fi
-if grep -qE "UnsatisfiedLinkError|FATAL EXCEPTION|Fatal signal" logcat-*.txt 2>/dev/null; then
-  echo "FAIL: crash or missing native symbol"
-  grep -hE -A6 "UnsatisfiedLinkError|FATAL EXCEPTION|Fatal signal" logcat-*.txt | head -40
+# Only our own process counts: the image's Google apps crash constantly ("DeviceDoctorHandler")
+# and matching their stack traces made this check fail runs that were perfectly healthy.
+CRASHES=$(grep -ahE -A10 "UnsatisfiedLinkError|FATAL EXCEPTION|Fatal signal" logcat-*.txt 2>/dev/null \
+  | grep -c "$PKG" || true)
+if [ "${CRASHES:-0}" -gt 0 ]; then
+  echo "FAIL: crash or missing native symbol in $PKG"
+  grep -ahE -A10 "UnsatisfiedLinkError|FATAL EXCEPTION|Fatal signal" logcat-*.txt \
+    | grep -B3 -A8 "$PKG" | head -40
   FAIL=1
 fi
 if [ "${COUNT:-0}" -ge 1 ] && [ "${SIZE:-0}" -lt 20 ]; then

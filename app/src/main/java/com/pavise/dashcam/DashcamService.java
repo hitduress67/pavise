@@ -57,8 +57,12 @@ public class DashcamService extends Service {
     private Thread migrator;
     private Thread thermals;
     private volatile boolean watchingThermals;
-    /** The user still wants to be recording, so a stopped engine should be restarted. */
-    private volatile boolean wantRecording;
+    /**
+     * The user still wants to be recording, so a stopped engine should be restarted. Public so
+     * the Activity can keep its preview engine off the camera while recovery is in progress —
+     * otherwise the preview wins the camera and every restart dies with "device disconnected".
+     */
+    public static volatile boolean wantRecording;
     /** Service is alive, engine is not, and a retry is pending. */
     public static volatile boolean waiting = false;
     private Thread supervisor;
@@ -294,6 +298,12 @@ public class DashcamService extends Service {
             bitrate = 24_000_000;
         }
         try {
+            // Whoever holds the camera for the live preview has to let go first, or the
+            // restart is rejected and the engine dies with "device disconnected".
+            try {
+                NativeBridge.nativeStopPreview();
+            } catch (Throwable ignored) {
+            }
             JSONObject cfg = new JSONObject();
             cfg.put("retention_minutes", retention);
             cfg.put("segment_seconds", segment);

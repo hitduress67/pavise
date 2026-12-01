@@ -477,6 +477,11 @@ public class MainActivity extends Activity {
         if (previewOn || startRequested || DashcamService.isRunning || !resumed || !hasCamera()) {
             return;
         }
+        // Recovery in progress: the service is trying to get the camera back, and a preview
+        // engine that grabs it first makes every restart fail.
+        if (DashcamService.wantRecording || DashcamService.waiting) {
+            return;
+        }
         boolean soft = useSoftPreview || "software".equals(prefs.getString("preview_mode", "auto"));
         // Opening a camera with no surface to draw on fails and then sits behind the
         // throttle for four seconds of black rectangles. Wait for the view to exist.
@@ -768,7 +773,7 @@ public class MainActivity extends Activity {
 
     /** True when anything is recording — the service, or the in-app fallback. */
     private boolean isRecording() {
-        return DashcamService.isRunning || inProcess;
+        return DashcamService.isRunning || DashcamService.waiting || inProcess;
     }
 
     /** Keep the segment being written plus the ones just before it. */
