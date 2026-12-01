@@ -1,0 +1,24 @@
+--- a/.github/workflows/emulator.yml
++++ b/.github/workflows/emulator.yml
+@@ -95,8 +95,14 @@
+           # the camera delivers no frames at all. The synthetic `emulated` camera does
+           # not need a working GL pipeline.
+           emulator-options: >-
+-            -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
++            -no-window -no-boot-anim -gpu swiftshader_indirect
+             -camera-back emulated -camera-front emulated
++          # NOTE: -no-audio was removed deliberately. With it, the emulator has
++          # no microphone input, AAudio open fails, and the smoke script's audio
++          # duration check can only WARN-skip — which is how the mic-start bug
++          # shipped with a green CI. The virtual mic produces silence, which is
++          # exactly what the duration/packet checks need: silence still has
++          # packets and duration, a dead mic has neither.
+           script: bash scripts/emulator-smoke.sh
+ 
+       - name: Upload screenshots and logs
+@@ -108,4 +114,5 @@
+             screenshot-*.png
+             logcat-*.txt
+             pavise-*.txt
++            clip-*.mp4
+           if-no-files-found: warn
