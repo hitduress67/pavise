@@ -275,6 +275,7 @@ mod android_api {
             "segments": st.segments.load(std::sync::atomic::Ordering::Relaxed),
             "bytes": st.bytes.load(std::sync::atomic::Ordering::Relaxed),
             "locked": st.locked.load(std::sync::atomic::Ordering::Relaxed),
+            "recovered_parts": st.recovered_parts.load(std::sync::atomic::Ordering::Relaxed),
             "low_space": st.low_space.load(std::sync::atomic::Ordering::Relaxed),
             "last_file": st.last_file.lock().map(|g| g.clone()).unwrap_or_default(),
             "error": st.error.lock().map(|g| g.clone()).unwrap_or_default(),

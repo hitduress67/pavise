@@ -49,6 +49,8 @@ public class DashcamService extends Service {
     public static volatile String thermalNote = "";
     /** Set when sound was requested but the microphone could not be used. */
     public static volatile String audioNote = "";
+
+    public static volatile String recoveredNote = "";
     /** True when this session declared the microphone foreground-service type. */
     private boolean useMic;
 
@@ -318,6 +320,20 @@ public class DashcamService extends Service {
             File dir = Storage.writeDir(this);
             boolean ok = NativeBridge.nativeStart(cfg.toString(), dir.getAbsolutePath());
             isRunning = ok;
+            // Surface any .part files the engine stashed on this start, so
+            // the main screen can say so instead of silently keeping them.
+            // (MainActivity wiring is a follow-up: read recoveredNote in
+            // render(), next to thermalNote/audioNote.)
+            try {
+                org.json.JSONObject st = new org.json.JSONObject(NativeBridge.nativeStatus());
+                int n = st.optInt("recovered_parts", 0);
+                recoveredNote = n > 0
+                        ? n + (n == 1
+                                ? " interrupted clip kept in Recovered/"
+                                : " interrupted clips kept in Recovered/")
+                        : "";
+            } catch (Throwable ignored) {
+            }
             if (!ok) {
                 Log.e(TAG, "nativeStart refused: " + NativeBridge.nativeStatus());
             }
