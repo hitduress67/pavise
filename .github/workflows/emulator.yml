@@ -84,6 +84,8 @@ jobs:
 
       - name: Run the app on an emulator
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          PAVISE_EMULATOR_NO_AUDIO: "1"
         with:
           api-level: ${{ matrix.api-level }}
           target: google_apis

@@ -24,6 +24,26 @@ use std::sync::Mutex;
 /// oldest byte still held and the loss is counted, never hidden.
 pub const FANOUT_CAPACITY_BYTES: usize = 1 << 20;
 
+/// Mono s16: one frame is one 2-byte sample, so a byte cursor is frames by / 2.
+pub const FANOUT_BYTES_PER_FRAME: usize = 2;
+
+/// Dual-audio power gate (PR #5): whether the shared-mic fan-out runs at
+/// all. Dual audio is opt-in — the Settings toggle, default off — until the
+/// 10-minute battery comparison on the S23 FE shows <=~5% extra draw.
+/// Until that measurement lands, `both` mode behaves exactly as Stage 1:
+/// the rear file carries the only audio track.
+pub fn dual_audio_enabled(mode: &str, audio: bool, dual_audio_opt_in: bool) -> bool {
+    mode == "both" && audio && dual_audio_opt_in
+}
+
+/// Whether this camera thread records an audio track. The front camera
+/// only ever has audio when dual audio is on; with it off, `both` mode
+/// falls back to Stage 1 (rear file carries the only audio track, front
+/// file is video-only, no second AAudio stream is ever opened).
+pub fn camera_wants_audio(audio: bool, dual_audio: bool, tag: &str) -> bool {
+    audio && (dual_audio || tag != "front")
+}
+
 struct FanoutInner {
     /// Bytes held, oldest first. `base` is the absolute position of the
     /// first byte in `buf`; `total` is the absolute position one past
@@ -86,6 +106,21 @@ impl AudioFanout {
         out
     }
 
+    /// Like `read`, plus the absolute frame number of the first byte
+    /// returned — the shared sample counter both AAC encoders stamp
+    /// their packets from, so the two files cannot drift apart.
+    /// A resynced (stale) cursor reports the frame of the bytes actually
+    /// returned, not the cursor the caller asked for.
+    pub fn read_with_frame(&self, cursor: &mut u64) -> (Vec<u8>, i64) {
+        let pcm = self.read(cursor);
+        let first_byte = if pcm.is_empty() {
+            *cursor
+        } else {
+            *cursor - pcm.len() as u64
+        };
+        (pcm, (first_byte / FANOUT_BYTES_PER_FRAME as u64) as i64)
+    }
+
     /// Bytes dropped for slow consumers, across all consumers.
     pub fn dropped(&self) -> u64 {
         self.inner
@@ -123,6 +158,21 @@ mod tests {
     }
 
     #[test]
+    fn two_cursors_share_one_sample_counter() {
+        let f = AudioFanout::new();
+        let mut a = 0u64;
+        let mut b = 0u64;
+        f.push(&[0u8; 2048]); // 1024 frames
+        let (_, fa) = f.read_with_frame(&mut a);
+        assert_eq!(fa, 0);
+        f.push(&[0u8; 2048]);
+        let (_, fb) = f.read_with_frame(&mut b);
+        assert_eq!(fb, 0); // b reads from the start: same counter
+        let (_, fa2) = f.read_with_frame(&mut a);
+        assert_eq!(fa2, 1024);
+    }
+
+    #[test]
     fn slow_consumer_resyncs_and_loss_is_counted() {
         let f = AudioFanout::new();
         let mut slow = 0u64;
@@ -139,5 +189,45 @@ mod tests {
         let got = f.read(&mut slow);
         assert_eq!(got.len(), FANOUT_CAPACITY_BYTES);
         assert!(f.dropped() > 0, "loss must be counted, not hidden");
+    }
+
+    #[test]
+    fn empty_fanout_reads_empty_with_zero_frame() {
+        // The audio-priming check keys on real AAC packets, not on the
+        // fan-out having been read: an empty fan-out must read as "nothing
+        // yet" (frame 0), never as a successful priming sample. A capture
+        // thread whose mic never started leaves the fan-out exactly like
+        // this for the whole run.
+        let f = AudioFanout::new();
+        let mut c = 0u64;
+        let (pcm, frame) = f.read_with_frame(&mut c);
+        assert!(pcm.is_empty());
+        assert_eq!(frame, 0);
+        assert_eq!(c, 0);
+    }
+
+    #[test]
+    fn dual_audio_gate_is_opt_in() {
+        // Default-off: both + audio on but no opt-in means no fan-out.
+        assert!(!dual_audio_enabled("both", true, false));
+        assert!(dual_audio_enabled("both", true, true));
+        // Single-camera mode never fans out, even opted in.
+        assert!(!dual_audio_enabled("back", true, true));
+        assert!(!dual_audio_enabled("front", true, true));
+        // Sound off means no fan-out either way.
+        assert!(!dual_audio_enabled("both", false, true));
+    }
+
+    #[test]
+    fn front_camera_audio_needs_dual_audio() {
+        // Stage 1 fallback: rear carries the only audio track.
+        assert!(camera_wants_audio(true, false, "back"));
+        assert!(!camera_wants_audio(true, false, "front"));
+        // Opted in: both cameras get a track.
+        assert!(camera_wants_audio(true, true, "back"));
+        assert!(camera_wants_audio(true, true, "front"));
+        // Sound off: nobody gets audio.
+        assert!(!camera_wants_audio(false, true, "back"));
+        assert!(!camera_wants_audio(false, true, "front"));
     }
 }
