@@ -41,21 +41,23 @@
 //! fix (8ba258cd) tried several recordable configs and called
 //! `ANativeWindow_setBuffersGeometry` with each config's
 //! `EGL_NATIVE_VISUAL_ID` — it still failed on all 8 configs. That
-//! theory was wrong: the real cause is **ordering**. The probe session
-//! in `rec.rs` had already built a capture session with the encoder
-//! input surface as its output target and was streaming frames into it
-//! before `attach_window` ran. A native window has exactly one producer;
-//! with the camera already connected, `eglCreateWindowSurface` cannot
-//! also connect EGL to the same window and fails BAD_MATCH no matter
-//! which config is tried. `setBuffersGeometry` made it worse: it
-//! rewrites the encoder surface's buffer format, which the MediaCodec
-//! encoder owns — a poisoned surface can then produce no frames at all
-//! (see the both-mode back-camera failure, 2026-12-01). Fix: the caller
-//! closes the probe session *before* attaching (see `rec.rs`), and
-//! `attach_surface` never touches the window geometry — it creates the
-//! surface directly on the untouched encoder window, as Grafika does,
-//! and logs the window's format plus each candidate's visual id and
-//! exact error so a remaining mismatch is named, not guessed.
+//! attempt ran **after** the probe session had already connected the
+//! camera to the encoder window, so the geometry call was ignored and
+//! the ordering fault hid the real mismatch. The 05e4999 ordering fix
+//! (close the probe session before attaching) was necessary but not
+//! sufficient: the S23 FE log then named the mismatch — the encoder
+//! window's format is 34 (`HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED`)
+//! while every recordable config has visual id 1 (RGBA_8888), so no
+//! config can ever match the untouched window. The correct fix, applied
+//! in `attach_surface` below: set the window's format to RGBA_8888
+//! **before** any `eglCreateWindowSurface` call, while the window is
+//! disconnected from the camera. That is safe here only because in the
+//! compositor path EGL is the window's sole producer — the camera feeds
+//! a SurfaceTexture and never writes into the encoder surface directly.
+//! It must never be done on the direct path, where the camera writes
+//! YUV into that same window (a forced RGBA format there is exactly
+//! what poisoned the surface and froze the back camera in both-mode,
+//! 2026-12-01).
 //!
 //! # Threading
 //!
@@ -97,7 +99,8 @@ use std::time::Duration;
 use jni::objects::{GlobalRef, JValue};
 use jni::{JavaVM, JNIEnv};
 use ndk_sys::{
-    ANativeWindow, ANativeWindow_fromSurface, ANativeWindow_getFormat, ANativeWindow_release,
+    ANativeWindow, ANativeWindow_fromSurface, ANativeWindow_getFormat,
+    ANativeWindow_release, ANativeWindow_setBuffersGeometry,
 };
 
 use crate::overlay;
@@ -151,9 +154,11 @@ mod ffi {
     /// From `EGL/egl.h`: the native visual (pixel format) of a config.
     /// Logged per candidate in `attach_surface` so a remaining
     /// EGL_BAD_MATCH names the mismatch (window format vs config visual
-    /// id) instead of guessing. Never written into the encoder window:
-    /// `ANativeWindow_setBuffersGeometry` on a MediaCodec input surface
-    /// rewrites a format the encoder owns and can poison it (S23 FE
+    /// id) instead of guessing. `attach_surface` writes RGBA_8888 into
+    /// the encoder window with `ANativeWindow_setBuffersGeometry` — but
+    /// only there, where EGL is the window's sole producer (compositor
+    /// path). Never on the direct path, where the camera writes YUV
+    /// into that window: forcing RGBA there poisons the surface (S23 FE
     /// both-mode back-camera freeze, 2026-12-01).
     pub const EGL_NATIVE_VISUAL_ID: EGLint = 0x302E;
     pub const EGL_VENDOR: EGLint = 0x3053;
@@ -785,13 +790,15 @@ impl GlCompositor {
             // Collect several candidates in preference order — RGBA8888
             // first, then opaque RGBX8888 — and let attach_surface try
             // each one. The context is created from the first candidate;
-            // the working config is recorded on attach. Do NOT call
-            // ANativeWindow_setBuffersGeometry on the encoder window to
-            // "match" a config: the encoder owns that window's format,
-            // and rewriting it poisoned the surface on the S23 FE
-            // (2026-12-01). The window must also be unconnected when
-            // attach runs — see run_camera in rec.rs, which closes the
-            // probe session first; a window already connected to the
+            // the working config is recorded on attach. attach_surface
+            // sets the encoder window's format to RGBA_8888 with
+            // ANativeWindow_setBuffersGeometry before creating the
+            // surface: the window's format is 34 (IMPLEMENTATION_DEFINED)
+            // on the S23 FE and no RGBA config can match it otherwise.
+            // That is safe only in the compositor path, where EGL is the
+            // window's sole producer. The window must also be unconnected
+            // when attach runs — see run_camera in rec.rs, which closes
+            // the probe session first; a window already connected to the
             // camera fails BAD_MATCH on every config.
             let mut configs: Vec<EGLConfig> = Vec::new();
             for alpha in [8, 0] {
@@ -1140,16 +1147,27 @@ fn attach_surface(state: &mut GlState, window: *mut ANativeWindow) -> Result<(),
             let _ = eglDestroySurface(state.display, state.window_surface);
             state.window_surface = EGL_NO_SURFACE;
         }
-        // The encoder window's format is the encoder's business, not
-        // EGL's: log it once, then create the surface directly on the
-        // untouched window (Grafika's approach). The caller guarantees
-        // the window is not connected to the camera yet — a window
-        // already streaming to the camera fails BAD_MATCH on every
-        // config, which is what happened on the S23 FE before this
-        // ordering was fixed (2026-12-01). Each candidate's visual id
-        // and exact error is recorded so a remaining failure names the
-        // mismatch instead of hiding behind the last error only.
-        let wfmt = ANativeWindow_getFormat(window);
+        // The encoder window's format is 34 (IMPLEMENTATION_DEFINED) on
+        // the S23 FE while every recordable config is visual id 1
+        // (RGBA_8888): no config can match the untouched window, and
+        // trying more configs will never work. Set the format to
+        // RGBA_8888 now — valid only here, where the caller guarantees
+        // the window is disconnected from the camera (probe session
+        // closed first, see rec.rs) and EGL is its sole producer: the
+        // camera feeds a SurfaceTexture, never this window. The status
+        // and the re-read format are logged so a failure names itself.
+        let mut wfmt = ANativeWindow_getFormat(window);
+        if wfmt != 1 {
+            let r = ANativeWindow_setBuffersGeometry(window, state.width, state.height, 1);
+            let after = ANativeWindow_getFormat(window);
+            gl_log(
+                4,
+                &format!(
+                    "EGL attach: encoder window format {wfmt} -> RGBA_8888 (setBuffersGeometry status {r}, format now {after})",
+                ),
+            );
+            wfmt = after;
+        }
         let configs = state.configs.clone();
         let total = configs.len();
         gl_log(

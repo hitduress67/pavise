@@ -234,6 +234,14 @@ pub struct Stats {
     /// Encoded frames written. Zero after a few seconds means the camera is not
     /// delivering to the encoder and the pipeline should be rebuilt at a lower size.
     pub frames: AtomicU64,
+    /// Per-camera encoded-frame counters. `frames` is shared by both
+    /// camera threads, so a probe that reads it can exit on the OTHER
+    /// camera's frames and declare a dead pipeline healthy (S23 FE
+    /// both-mode, 2026-12-01: back probe exited on front's frames, logged
+    /// "frames flowing", then never opened a segment). The probe and the
+    /// proved check must use the thread's own counter.
+    pub frames_back: AtomicU64,
+    pub frames_front: AtomicU64,
     /// `.part` files stashed into `Recovered/` on this start, instead of deleted,
     /// plus segments the Stage 2 repair sweep rebuilt from `Recovered/`
     /// (those appear as `PAVISE_<stamp>_recovered.mp4` in the main folder).
@@ -244,6 +252,25 @@ impl Stats {
     pub fn set_error(&self, e: impl Into<String>) {
         if let Ok(mut g) = self.error.lock() {
             *g = e.into();
+        }
+    }
+
+    /// Encoded frames produced by this camera thread only ("back"/"front").
+    pub fn frames_for(&self, tag: &str) -> u64 {
+        if tag == "back" {
+            self.frames_back.load(Ordering::Relaxed)
+        } else {
+            self.frames_front.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Count one encoded frame for the global counter and for this camera.
+    fn add_frame(&self, tag: &str) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if tag == "back" {
+            self.frames_back.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.frames_front.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -946,7 +973,7 @@ unsafe fn pump_video(
                 // that decides whether a candidate size/template works reads this counter,
                 // and counting only inside the write path made it declare a perfectly
                 // healthy pipeline dead: it tore down working sessions and retried for 32 s.
-                stats.frames.fetch_add(1, Ordering::Relaxed);
+                stats.add_frame(tag);
                 if seg.is_none() && allow_open {
                     // A segment needs both track formats up front; the video format
                     // arrives first, so audio is safe to attach once `afmt` is known.
@@ -1199,6 +1226,36 @@ impl Session {
         false
     }
 
+    /// Wait for this session's onClosed callback (up to `ms`). Session
+    /// close is asynchronous: building a second session on the same camera
+    /// device while the first is still closing can leave the new session
+    /// repeating into nothing — the camera keeps delivering to the dead
+    /// session, and the new pipeline produces no frames for the whole run
+    /// (S23 FE both-mode back camera, 2026-12-01, after the overlay-failure
+    /// fallback rebuild). Rebuilds must wait for this before creating the
+    /// replacement session.
+    unsafe fn wait_closed(&self, ms: u64) -> bool {
+        if self.ctx.closed.load(Ordering::Acquire) {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < deadline {
+            ALooper_pollOnce(
+                20,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if self.ctx.closed.load(Ordering::Acquire) {
+                return true;
+            }
+            if CAMERA_LOST.load(Ordering::Acquire) {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Record that frames are arriving. Suppresses the "no frames" warning at close.
     fn mark_proved(&self) {
         self.ctx.proved.store(true, Ordering::Release);
@@ -1252,6 +1309,13 @@ impl Session {
         preview_win: usize,
     ) -> bool {
         self.close();
+        // Do not build the replacement until the old session reports
+        // closed: two live sessions on one device race, and the new one
+        // can end up repeating into nothing. 1 s is generous — onClosed
+        // normally arrives in milliseconds — and a timeout only warns.
+        if !self.wait_closed(1000) {
+            log::warn("capture session rebuild: previous session did not report closed within 1s — rebuilding anyway");
+        }
         match Session::build(dev, enc, preview_win, self.template) {
             Some(mut ns) => {
                 // Keep the old callback context alive (see `retired_ctxs`):
@@ -1557,12 +1621,16 @@ unsafe fn run_camera(
         // Give the pipeline eight seconds to produce one frame. A software-rendered
         // emulator on two cores can be slow to start, and a real phone that advertises
         // a size it cannot stream would otherwise record silence indefinitely.
-        let before = stats.frames.load(Ordering::Relaxed);
+        // Per-camera counter: the global one is shared, so this thread's
+        // probe used to exit the moment the OTHER camera produced a frame
+        // and then logged "frames flowing" for a pipeline that had
+        // delivered nothing of its own.
+        let before = stats.frames_for(tag);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         let mut probe_vfmt: *mut AMediaFormat = std::ptr::null_mut();
         let mut probe_seg: Option<Seg> = None;
         while std::time::Instant::now() < deadline
-            && stats.frames.load(Ordering::Relaxed) == before
+            && stats.frames_for(tag) == before
             && !stop.load(Ordering::Acquire)
         {
             ALooper_pollOnce(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
@@ -1579,7 +1647,7 @@ unsafe fn run_camera(
                 false,
             );
         }
-        let got_frames = stats.frames.load(Ordering::Relaxed) > before;
+        let got_frames = stats.frames_for(tag) > before;
         if got_frames {
             sess.mark_proved();
         }
@@ -1706,6 +1774,49 @@ unsafe fn run_camera(
                                 "{} camera: overlay unavailable, recording direct on a rebuilt encoder",
                                 tag
                             ));
+                            // Prove the rebuilt pipeline before trusting it:
+                            // the 8ba258cd fallback rebuilt and then recorded
+                            // nothing for the whole run (back camera, both
+                            // mode) with no warning until close. Per-camera
+                            // counter again — the global one would be
+                            // satisfied by the other camera's frames.
+                            let rb_before = stats.frames_for(tag);
+                            let rb_deadline = std::time::Instant::now()
+                                + std::time::Duration::from_secs(3);
+                            while std::time::Instant::now() < rb_deadline
+                                && stats.frames_for(tag) == rb_before
+                                && !stop.load(Ordering::Acquire)
+                            {
+                                ALooper_pollOnce(
+                                    0,
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                );
+                                pump_video(
+                                    codec,
+                                    &mut vfmt,
+                                    std::ptr::null_mut(),
+                                    &mut seg,
+                                    cfg,
+                                    dir,
+                                    tag,
+                                    stats,
+                                    ENCODE_PROBE_WAIT_US,
+                                    false,
+                                );
+                            }
+                            if stats.frames_for(tag) > rb_before {
+                                log::info(&format!(
+                                    "{} camera: rebuilt encoder frames flowing",
+                                    tag
+                                ));
+                            } else {
+                                log::warn(&format!(
+                                    "{} camera: rebuilt encoder produced no frames in 3s — recording continues direct, first segment may not open",
+                                    tag
+                                ));
+                            }
                         }
                     }
                 }
@@ -1875,7 +1986,7 @@ unsafe fn run_camera(
             if let Some(m) = mic.as_mut() {
                 m.drain(&mut seg);
             }
-            if stats.frames.load(Ordering::Relaxed) > 0 {
+            if stats.frames_for(tag) > 0 {
                 sess.mark_proved();
             }
             let afmt = mic.as_ref().map(|m| m.fmt).unwrap_or(std::ptr::null_mut());
