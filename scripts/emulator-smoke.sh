@@ -93,19 +93,34 @@ find_label() {   # $1 = visible label; prints "x y"
 }
 
 tap_label() {    # $1 = label, $2 = logcat pattern that proves it worked
-  xy=$(find_label "$1" || true)
-  if [ -n "$xy" ]; then
-    echo "  \"$1\" at $xy (accessibility tree)"
-    adb shell input tap $xy
-    return 0
-  fi
   size=$(adb shell wm size | tr -d '\r' | awk -F'[: x]+' 'END{print $(NF-1)"x"$NF}')
   W=${size%x*}
   H=${size#*x}
   X=$((W / 2))
+
+  # The tree can report a node that is scrolled out of view, in which case the coordinates
+  # point at whatever is drawn there. Tap, then require the effect; if nothing happened,
+  # scroll and look again instead of declaring the button broken.
+  for attempt in 1 2 3; do
+    xy=$(find_label "$1" || true)
+    if [ -n "$xy" ]; then
+      echo "  \"$1\" at $xy (accessibility tree, attempt $attempt)"
+      adb shell input tap $xy
+      sleep 4
+      if [ -z "$2" ] || adb logcat -d -s Pavise:V 2>/dev/null | grep -q "$2"; then
+        return 0
+      fi
+      echo "  \"$1\" was tapped but nothing happened; scrolling and retrying"
+    else
+      echo "  no \"$1\" in the tree (attempt $attempt); scrolling"
+    fi
+    adb shell input swipe "$X" $((H * 7 / 10)) "$X" $((H * 45 / 100)) 300 || true
+    sleep 2
+  done
+
   for frac in 620 700 780 560 860; do
     Y=$((H * frac / 1000))
-    echo "  no \"$1\" in the tree; tapping ($X,$Y) of ${W}x${H}"
+    echo "  last resort: tapping ($X,$Y) of ${W}x${H}"
     adb shell input tap "$X" "$Y"
     sleep 4
     if [ -n "$2" ] && adb logcat -d -s Pavise:V 2>/dev/null | grep -q "$2"; then
