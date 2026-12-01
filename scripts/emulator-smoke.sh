@@ -52,6 +52,27 @@ adb exec-out screencap -p > screenshot-1-launch.png
 state "after launch"
 dump_logcat launch
 
+say "is the live preview showing a picture, or a flat rectangle?"
+# The app reads its own preview view back as a bitmap and logs the result. Counting frames
+# delivered by the camera proves nothing about the screen: a SurfaceView can swallow the
+# picture entirely while every counter says the preview is running.
+PREVIEW_PIXELS=""
+for _ in $(seq 1 10); do
+  PREVIEW_PIXELS=$(adb logcat -d -s Pavise 2>/dev/null | grep -o "preview pixels: .*" | tail -1)
+  [ -n "$PREVIEW_PIXELS" ] && break
+  sleep 2
+done
+echo "preview pixels:      ${PREVIEW_PIXELS:-none reported}"
+PVAR=$(printf '%s' "$PREVIEW_PIXELS" | sed -n 's/.*variance=\([0-9.]*\).*/\1/p')
+if [ -z "${PVAR:-}" ]; then
+  echo "WARN: the app did not report preview pixels (view may not have been created)"
+elif awk "BEGIN{exit !($PVAR > 25)}"; then
+  echo "PASS: the preview view is showing a camera image (variance $PVAR)"
+else
+  echo "FAIL: the preview view is flat (variance $PVAR) — the user sees a blank rectangle"
+  PREVIEW_FAIL=1
+fi
+
 # The service is exported="false" on purpose, so adb cannot start it — tapping the real
 # button is the better test anyway: it covers the UI, the permission check and the
 # preview-shutdown-before-record sequence a direct service call would skip.
@@ -179,6 +200,7 @@ SIZE=$(adb shell du -sk "$DIR" 2>/dev/null | awk '{print $1}' || echo 0)
 echo "mp4 files visible to shell: ${COUNT:-unknown}, directory size: ${SIZE:-unknown} kB"
 
 FAIL=0
+if [ "${PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
 # The live preview is a separate engine; if it never starts, the user sees two black
 # rectangles, which is one of the things that made the app look broken on a phone.
 PREVIEW=$(cat pavise-*.txt 2>/dev/null | grep -c "engine start.*preview=true" || true)

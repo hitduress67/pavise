@@ -354,6 +354,8 @@ public class SettingsActivity extends Activity {
         if (!startErrors.isEmpty()) {
             sb.append("--- why the last start failed ---\n").append(startErrors).append('\n');
         }
+        sb.append("--- ui.log (what the app itself saw) ---\n").append(PaviseLog.tail(3000))
+                .append('\n');
         sb.append("--- pavise.log ---\n").append(tail(log, 8000));
 
         ScrollView scroll = new ScrollView(this);
@@ -435,7 +437,7 @@ public class SettingsActivity extends Activity {
         try {
             return NativeBridge.nativeVersion();
         } catch (Throwable t) {
-            return "0.10.3";
+            return "0.11.0";
         }
     }
 

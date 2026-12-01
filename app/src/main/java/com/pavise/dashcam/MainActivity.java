@@ -11,8 +11,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
 import android.view.Surface;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.graphics.Bitmap;
+import android.graphics.SurfaceTexture;
+import android.view.TextureView;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -40,7 +41,9 @@ public class MainActivity extends Activity {
     private LinearLayout setupCard;
     private View dot;
     private LinearLayout previewRow;
-    private SurfaceView previewBack, previewFront;
+    private TextureView previewBack, previewFront;
+    /** Kept so the NativeBridge reference can be handed back when the view goes away. */
+    private Surface backSurface, frontSurface;
     private boolean lastRunning;
     private boolean previewOn;
     private boolean resumed;
@@ -57,6 +60,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        initLogging();
         prefs = getSharedPreferences(Storage.PREFS, MODE_PRIVATE);
         IconSwitcher.heal(this);
         setContentView(build());
@@ -240,33 +244,53 @@ public class MainActivity extends Activity {
         return scroll;
     }
 
-    private SurfaceView makePreview(final int slot) {
-        SurfaceView v = new SurfaceView(this);
+    /**
+     * A TextureView, not a SurfaceView.
+     *
+     * A SurfaceView lives in its own window layer, which is why the preview could report a
+     * running engine and delivered frames while the user saw the view's background colour: the
+     * camera was drawing into a layer that never made it to the screen. A TextureView is
+     * composited inside the normal view hierarchy, works inside the scroller, and — the part
+     * that matters most — can be read back as a bitmap, so the app can check its own preview
+     * instead of assuming it works.
+     */
+    private TextureView makePreview(final int slot) {
+        TextureView v = new TextureView(this);
         v.setBackgroundColor(0xFF15120F);
-        // Camera2 only accepts supported stream sizes. Leave the surface at its
-        // layout size (e.g. 540x330) and createCaptureSession fails; 720p is a size
-        // every Android camera supports, and SurfaceView scales it to the view.
-        v.getHolder().setFixedSize(1280, 720);
-        v.getHolder().addCallback(new SurfaceHolder.Callback() {
+        v.setOpaque(true);
+        v.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
-            public void surfaceCreated(SurfaceHolder h) {
-                attachPreview(slot, h.getSurface());
+            public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
+                // Camera2 only accepts stream sizes the camera advertises; 720p is universal.
+                st.setDefaultBufferSize(1280, 720);
+                attachPreview(slot, new Surface(st));
                 startPreviewEngine();
+                schedulePreviewPixelCheck();
             }
 
             @Override
-            public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {
-                attachPreview(slot, h.getSurface());
+            public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
+                st.setDefaultBufferSize(1280, 720);
             }
 
             @Override
-            public void surfaceDestroyed(SurfaceHolder h) {
-                // Detach so the engine rebuilds its session without a preview
-                // output instead of writing into a destroyed buffer queue.
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
                 attachPreview(slot, null);
+                return true;
+            }
+
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture st) {
             }
         });
         return v;
+    }
+
+    private void initLogging() {
+        try {
+            PaviseLog.init(this);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void attachPreview(int slot, Surface s) {
@@ -274,14 +298,91 @@ public class MainActivity extends Activity {
             NativeBridge.nativeSetPreview(slot, s);
         } catch (Throwable ignored) {
         }
+        if (slot == 0) {
+            backSurface = s;
+        } else {
+            frontSurface = s;
+        }
     }
 
-    private static boolean surfaceReady(SurfaceView v) {
-        if (v == null || v.getVisibility() != View.VISIBLE) {
-            return false;
+    private static boolean surfaceReady(TextureView v) {
+        return v != null && v.getVisibility() == View.VISIBLE && v.isAvailable()
+                && v.getSurfaceTexture() != null;
+    }
+
+    /**
+     * Read the preview back and say whether it is actually showing anything.
+     *
+     * This is the check that was missing all along: the engine can log "frames delivered"
+     * while the user stares at a flat rectangle, because a frame that reaches a buffer is not
+     * a frame that reaches a screen. A blank view has ~zero variance; a camera image does not.
+     */
+    private void schedulePreviewPixelCheck() {
+        ui.removeCallbacks(pixelCheck);
+        ui.postDelayed(pixelCheck, 2500);
+    }
+
+    private final Runnable pixelCheck = new Runnable() {
+        @Override
+        public void run() {
+            String report = previewPixelReport();
+            if (report == null) {
+                return;
+            }
+            android.util.Log.i("Pavise", "preview pixels: " + report);
+            try {
+                PaviseLog.note("preview pixels: " + report);
+            } catch (Throwable ignored) {
+            }
+            if (report.contains("flat")) {
+                previewError = "the preview engine is running but the view is blank";
+            } else if (previewError.startsWith("the preview engine is running")) {
+                previewError = "";
+            }
+            render();
         }
-        SurfaceHolder h = v.getHolder();
-        return h != null && h.getSurface() != null && h.getSurface().isValid();
+    };
+
+    /** Mean and variance of what the preview view is actually showing, or null if unreadable. */
+    private String previewPixelReport() {
+        TextureView v = surfaceReady(previewBack) ? previewBack
+                : surfaceReady(previewFront) ? previewFront : null;
+        if (v == null) {
+            return null;
+        }
+        Bitmap b;
+        try {
+            b = v.getBitmap(160, 90);
+        } catch (Throwable t) {
+            return "unreadable (" + t.getClass().getSimpleName() + ")";
+        }
+        if (b == null) {
+            return "unreadable (no bitmap)";
+        }
+        double sum = 0, sum2 = 0;
+        int n = 0;
+        try {
+            for (int y = 0; y < b.getHeight(); y++) {
+                for (int x = 0; x < b.getWidth(); x++) {
+                    int c = b.getPixel(x, y);
+                    double lum = 0.299 * ((c >> 16) & 0xFF) + 0.587 * ((c >> 8) & 0xFF)
+                            + 0.114 * (c & 0xFF);
+                    sum += lum;
+                    sum2 += lum * lum;
+                    n++;
+                }
+            }
+        } finally {
+            b.recycle();
+        }
+        if (n == 0) {
+            return "unreadable (empty bitmap)";
+        }
+        double mean = sum / n;
+        double var = sum2 / n - mean * mean;
+        return String.format(java.util.Locale.US,
+                "mean=%.1f variance=%.1f %s", mean, var,
+                var < 25.0 ? "flat — nothing is being displayed" : "camera image present");
     }
 
     /**
