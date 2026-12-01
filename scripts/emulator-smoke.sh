@@ -267,6 +267,7 @@ FAIL=0
 if [ "${PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${RESUME_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${LISTING_FAIL:-0}" = "1" ]; then FAIL=1; fi
+if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
 # The live preview is a separate engine; if it never starts, the user sees two black
 # rectangles, which is one of the things that made the app look broken on a phone.
 PREVIEW=$(cat pavise-*.txt 2>/dev/null | grep -c "engine start.*preview=true" || true)
@@ -342,6 +343,22 @@ adb shell am force-stop "$PKG" >/dev/null 2>&1
 adb shell am start -W -n "$PKG/.MainActivity" >/dev/null 2>&1
 sleep 6
 dump_logcat relaunch
+
+say "the About screen opens and does not crash"
+adb shell am force-stop "$PKG" >/dev/null 2>&1
+adb shell am start -W -n "$PKG/.AboutActivity" >/dev/null 2>&1
+sleep 4
+adb exec-out screencap -p > screenshot-5-about.png
+FOCUS=$(adb shell dumpsys activity activities 2>/dev/null | grep -m1 -o "com.pavise.dashcam/[A-Za-z.]*")
+echo "about screen:        ${FOCUS:-not in the foreground}"
+if printf '%s' "$FOCUS" | grep -q "AboutActivity"; then
+  echo "PASS: the About screen is showing"
+else
+  echo "FAIL: the About screen did not open"
+  ABOUT_FAIL=1
+fi
+dump_logcat about
+adb shell am force-stop "$PKG" >/dev/null 2>&1
 
 say "the on-screen preview path (used when a phone shows a blank preview)"
 # Same engine, frames painted into an ImageView instead of a camera surface. This is the path a
