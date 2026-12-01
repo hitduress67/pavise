@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.pavise.dashcam"
-    android:versionCode="21"
-    android:versionName="0.13.0">
+    android:versionCode="22"
+    android:versionName="0.14.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Only for the update check in Settings; nothing else leaves the device. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
@@ -79,6 +81,12 @@
             android:name=".SettingsActivity"
             android:exported="false"
             android:label="Settings"
+            android:parentActivityName=".MainActivity" />
+
+        <activity
+            android:name=".AboutActivity"
+            android:exported="false"
+            android:label="About"
             android:parentActivityName=".MainActivity" />
 
         <activity

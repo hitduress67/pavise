@@ -41,7 +41,8 @@ public class MainActivity extends Activity {
     private TextView setupText, setupBtn, protectTitle, protectSub;
     private LinearLayout setupCard;
     private View dot;
-    private LinearLayout previewRow;
+    private LinearLayout previewRow, recentStrip;
+    private TextView recTile, clipsTile, freeTile, camsLabel;
     private TextureView previewBack, previewFront;
     /** Wrappers: a TextureView cannot carry a background, so the placeholder colour lives here. */
     private View previewBackBox, previewFrontBox;
@@ -103,8 +104,9 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int m = Ui.dp(this, Ui.MARGIN);
-        root.setPadding(m, Ui.dp(this, 22), m, Ui.dp(this, 24));
+        root.setPadding(m, Ui.dp(this, 20), m, Ui.dp(this, 26));
 
+        // ---- header: the name, and the two places worth going
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -114,146 +116,276 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView recordingsLink = Ui.text(this, "Recordings", 12f, Ui.DIM);
-        recordingsLink.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
-        recordingsLink.setOnClickListener(v ->
-                startActivity(new Intent(this, RecordingsActivity.class)));
+        recordingsLink.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10));
+        recordingsLink.setOnClickListener(v -> openRecordings());
         header.addView(recordingsLink);
 
         TextView settingsLink = Ui.text(this, "Settings", 12f, Ui.DIM);
-        settingsLink.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8));
+        settingsLink.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), 0, Ui.dp(this, 10));
         settingsLink.setOnClickListener(v ->
                 startActivity(new Intent(this, SettingsActivity.class)));
         header.addView(settingsLink);
-        root.addView(header, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(header);
 
-        root.addView(new View(this), new LinearLayout.LayoutParams(1, Ui.dp(this, 14)));
+        // ---- live view label
+        LinearLayout liveRow = new LinearLayout(this);
+        liveRow.setOrientation(LinearLayout.HORIZONTAL);
+        liveRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView liveLabel = Ui.text(this, "LIVE VIEW", 9f, Ui.DIM);
+        liveLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        liveRow.addView(liveLabel, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        camsLabel = Ui.text(this, "", 9f, Ui.DIM);
+        liveRow.addView(camsLabel);
+        LinearLayout.LayoutParams liveLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        liveLp.topMargin = Ui.dp(this, 16);
+        liveLp.bottomMargin = Ui.dp(this, 8);
+        root.addView(liveRow, liveLp);
 
-        // ---- setup: only visible while something is actually missing
-        setupCard = Ui.card(this);
-        setupText = Ui.text(this, "", 11f, Ui.AMBER);
-        setupText.setPadding(0, 0, 0, Ui.dp(this, 10));
-        setupCard.addView(setupText);
-        setupBtn = Ui.button(this, "Fix it", Ui.BG);
-        setupBtn.setBackground(Ui.round(Ui.AMBER, Ui.dp(this, 14)));
-        setupBtn.setOnClickListener(v -> {
-            if (!Setup.camera(this)
-                    && Setup.blocked(this, Manifest.permission.CAMERA)) {
-                Setup.openAppSettings(this);
-                Toast.makeText(this, "Turn on Camera for Pavise", Toast.LENGTH_LONG).show();
-                return;
-            }
-            if (Setup.camera(this) && !Battery.isExempt(this)
-                    && Setup.missing(this, prefs.getBoolean("audio", true)).isEmpty()) {
-                Battery.requestExemption(this);
-                return;
-            }
-            Setup.request(this, prefs.getBoolean("audio", true));
-        });
-        setupCard.addView(setupBtn);
-        setupCard.setVisibility(View.GONE);
-        root.addView(setupCard);
-
-        // ---- live preview (rear + front)
+        // ---- the picture, as large as the phone allows
         previewRow = new LinearLayout(this);
         previewRow.setOrientation(LinearLayout.HORIZONTAL);
         View backBox = makePreview(0);
         View frontBox = makePreview(1);
 
         LinearLayout.LayoutParams left =
-                new LinearLayout.LayoutParams(0, Ui.dp(this, 132), 1f);
+                new LinearLayout.LayoutParams(0, Ui.dp(this, 172), 1f);
         left.rightMargin = Ui.dp(this, 4);
         previewRow.addView(backBox, left);
         LinearLayout.LayoutParams right =
-                new LinearLayout.LayoutParams(0, Ui.dp(this, 132), 1f);
+                new LinearLayout.LayoutParams(0, Ui.dp(this, 172), 1f);
         right.leftMargin = Ui.dp(this, 4);
         previewRow.addView(frontBox, right);
         root.addView(previewRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        TextView hint = Ui.text(this, "Live view — rear and front", 9f, Ui.DIM);
-        hint.setPadding(Ui.dp(this, 2), Ui.dp(this, 6), 0, 0);
-        root.addView(hint);
+        // ---- state line: dot, word, timer
+        LinearLayout status = new LinearLayout(this);
+        status.setOrientation(LinearLayout.HORIZONTAL);
+        status.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = Ui.dp(this, 14);
+        root.addView(status, stLp);
 
-        root.addView(new View(this), new LinearLayout.LayoutParams(1, Ui.dp(this, 16)));
-
-        // ---- status
-        LinearLayout status = Ui.card(this);
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
         dot = new View(this);
-        row.addView(dot, new LinearLayout.LayoutParams(Ui.dp(this, 12), Ui.dp(this, 12)));
-        stateText = Ui.text(this, "IDLE", 11f, Ui.DIM);
+        status.addView(dot, new LinearLayout.LayoutParams(Ui.dp(this, 10), Ui.dp(this, 10)));
+        stateText = Ui.text(this, "IDLE", 12f, Ui.DIM);
         stateText.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         slp.leftMargin = Ui.dp(this, 10);
-        row.addView(stateText, slp);
-
-        timerText = Ui.text(this, "", 13f, Ui.TEXT);
-        timerText.setGravity(Gravity.END);
+        status.addView(stateText, slp);
+        timerText = Ui.text(this, "", 15f, Ui.TEXT);
         timerText.setTypeface(Typeface.MONOSPACE);
-        row.addView(timerText, new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        status.addView(row);
+        status.addView(timerText);
 
-        subText = Ui.text(this, "", 12f, Ui.DIM);
-        subText.setPadding(0, Ui.dp(this, 10), 0, 0);
-        status.addView(subText);
+        subText = Ui.text(this, "", 11f, Ui.DIM);
+        subText.setPadding(0, Ui.dp(this, 6), 0, 0);
+        root.addView(subText);
+
+        // ---- the one control that matters
+        primaryBtn = Ui.text(this, "Start recording", 18f, 0xFFFFFFFF);
+        primaryBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        primaryBtn.setGravity(Gravity.CENTER);
+        primaryBtn.setOnClickListener(v -> toggle());
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 64));
+        pLp.topMargin = Ui.dp(this, 16);
+        root.addView(primaryBtn, pLp);
+
+        // ---- the two things people do while driving
+        LinearLayout quick = new LinearLayout(this);
+        quick.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        qLp.topMargin = Ui.dp(this, 10);
+        root.addView(quick, qLp);
+
+        protectTitle = quickButton("Keep this clip", "Protects the file being recorded now");
+        protectTitle.setOnClickListener(v -> lockNow());
+        LinearLayout.LayoutParams plp1 = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        plp1.rightMargin = Ui.dp(this, 5);
+        quick.addView(protectTitle, plp1);
+
+        protectSub = quickButton("Save last 5 min", "Copies the last five minutes to Saved");
+        protectSub.setOnClickListener(v -> snapshotRecent());
+        LinearLayout.LayoutParams plp2 = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        plp2.leftMargin = Ui.dp(this, 5);
+        quick.addView(protectSub, plp2);
+
+        // ---- three numbers, no hunting
+        LinearLayout tiles = new LinearLayout(this);
+        tiles.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tLp.topMargin = Ui.dp(this, 14);
+        root.addView(tiles, tLp);
+        recTile = addTile(tiles, "SESSION", 0, 2f);
+        clipsTile = addTile(tiles, "CLIPS", 1, 2f);
+        freeTile = addTile(tiles, "FREE", 2, 2f);
+
+        // ---- newest clips, with their frames
+        LinearLayout recentRow = new LinearLayout(this);
+        recentRow.setOrientation(LinearLayout.HORIZONTAL);
+        recentRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rLp.topMargin = Ui.dp(this, 18);
+        rLp.bottomMargin = Ui.dp(this, 8);
+        root.addView(recentRow, rLp);
+        TextView recentLabel = Ui.text(this, "RECENT", 9f, Ui.DIM);
+        recentLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        recentRow.addView(recentLabel, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView allClips = Ui.text(this, "All recordings", 11f, Ui.ACCENT);
+        allClips.setOnClickListener(v -> openRecordings());
+        recentRow.addView(allClips);
+
+        android.widget.HorizontalScrollView recentScroll =
+                new android.widget.HorizontalScrollView(this);
+        recentScroll.setHorizontalScrollBarEnabled(false);
+        recentStrip = new LinearLayout(this);
+        recentStrip.setOrientation(LinearLayout.HORIZONTAL);
+        recentScroll.addView(recentStrip);
+        root.addView(recentScroll);
 
         sensorsText = Ui.text(this, "", 10f, Ui.DIM);
-        sensorsText.setPadding(0, Ui.dp(this, 5), 0, 0);
-        status.addView(sensorsText);
+        sensorsText.setPadding(0, Ui.dp(this, 12), 0, 0);
+        root.addView(sensorsText);
 
         errorText = Ui.text(this, "", 11f, Ui.AMBER);
         errorText.setPadding(0, Ui.dp(this, 8), 0, 0);
         errorText.setVisibility(View.GONE);
-        status.addView(errorText);
-        root.addView(status);
+        root.addView(errorText);
 
-        // ---- primary action
-        primaryBtn = Ui.text(this, "", 17f, 0xFFFFFFFF);
-        primaryBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        primaryBtn.setGravity(Gravity.CENTER);
-        primaryBtn.setOnClickListener(v -> toggle());
-        root.addView(primaryBtn, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 62)));
-
-        // Keeping a clip is the whole point of a dashcam, but "lock" means nothing to
-        // someone who has not thought about ring buffers — so say what it does.
-        LinearLayout protect = Ui.card(this);
-        protectTitle = Ui.text(this, "Protect the current video", 13f, Ui.TEXT);
-        protectTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        protect.addView(protectTitle);
-        protectSub = Ui.text(this,
-                "Pavise records in a loop and deletes the oldest footage. Tap to keep the"
-                        + " video being recorded now — it stays until you delete it.",
-                11f, Ui.DIM);
-        protectSub.setPadding(0, Ui.dp(this, 5), 0, 0);
-        protect.addView(protectSub);
-        protect.setOnClickListener(v -> lockNow());
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        plp.topMargin = Ui.dp(this, 10);
-        root.addView(protect, plp);
-
-        TextView snapshotBtn = Ui.text(this, "Save the last 5 minutes", 12f, Ui.ACCENT);
-        snapshotBtn.setGravity(Gravity.CENTER);
-        snapshotBtn.setOnClickListener(v -> snapshotRecent());
-        LinearLayout.LayoutParams slp2 = new LinearLayout.LayoutParams(
+        // ---- first-run setup, only when something is actually wrong
+        setupCard = Ui.card(this);
+        setupText = Ui.text(this, "", 11f, Ui.AMBER);
+        setupCard.addView(setupText);
+        setupBtn = Ui.button(this, "Fix it", Ui.BG);
+        setupBtn.setBackground(Ui.round(Ui.AMBER, Ui.dp(this, 14)));
+        setupBtn.setOnClickListener(v -> Setup.request(this, prefs.getBoolean("audio", true)));
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 42));
-        slp2.topMargin = Ui.dp(this, 8);
-        root.addView(snapshotBtn, slp2);
+        sbLp.topMargin = Ui.dp(this, 10);
+        setupCard.addView(setupBtn, sbLp);
+        setupCard.setVisibility(View.GONE);
+        root.addView(setupCard);
 
-        TextView foot = Ui.text(this, "Battery, storage, icon and timings live in Settings",
-                10f, Ui.DIM);
+        TextView foot = Ui.text(this, "Recording runs in the background and keeps only the last "
+                + prefs.getInt("retention", 15) + " minutes.", 10f, Ui.DIM);
         foot.setGravity(Gravity.CENTER);
-        foot.setPadding(0, Ui.dp(this, 12), 0, 0);
+        foot.setPadding(0, Ui.dp(this, 14), 0, 0);
         root.addView(foot);
 
         scroll.addView(root);
         return scroll;
+    }
+
+    private TextView quickButton(String title, String hint) {
+        TextView t = Ui.text(this, title, 12f, Ui.TEXT);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setGravity(Gravity.CENTER);
+        t.setBackground(Ui.round(Ui.SURFACE, Ui.dp(this, 14), Ui.STROKE,
+                Math.max(1, Ui.dp(this, 0.7f))));
+        t.setPadding(Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14));
+        t.setContentDescription(hint);
+        return t;
+    }
+
+    /** One tile in the numbers row; returns the value view so the tick can update it. */
+    private TextView addTile(LinearLayout row, String label, int index, float weight) {
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setGravity(Gravity.CENTER);
+        tile.setBackground(Ui.round(Ui.SURFACE, Ui.dp(this, 16), Ui.STROKE,
+                Math.max(1, Ui.dp(this, 0.7f))));
+        tile.setPadding(Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12));
+
+        TextView value = Ui.text(this, "—", 15f, Ui.TEXT);
+        value.setTypeface(Typeface.DEFAULT_BOLD);
+        value.setGravity(Gravity.CENTER);
+        tile.addView(value);
+
+        TextView name = Ui.text(this, label, 8f, Ui.DIM);
+        name.setGravity(Gravity.CENTER);
+        name.setPadding(0, Ui.dp(this, 4), 0, 0);
+        tile.addView(name);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, weight);
+        if (index > 0) {
+            lp.leftMargin = Ui.dp(this, 8);
+        }
+        row.addView(tile, lp);
+        return value;
+    }
+
+    private void openRecordings() {
+        try {
+            startActivity(new Intent(this, RecordingsActivity.class));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Newest three clips, as frames, so the app opens on something recognisable. */
+    private void refreshRecent() {
+        if (recentStrip == null) {
+            return;
+        }
+        recentStrip.removeAllViews();
+        File dir = Storage.writeDir(this);
+        List<File> clips = new ArrayList<>();
+        File[] roots = new File[]{dir, new File(dir, "Saved")};
+        for (File folder : roots) {
+            File[] files = folder == null ? null : folder.listFiles();
+            if (files == null) {
+                continue;
+            }
+            for (File f : files) {
+                String n = f.getName().toLowerCase(Locale.US);
+                if (f.isFile() && n.endsWith(".mp4") && !n.endsWith(".part")) {
+                    clips.add(f);
+                }
+            }
+        }
+        clips.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        int shown = 0;
+        for (final File f : clips) {
+            if (shown >= 4) {
+                break;
+            }
+            Bitmap b;
+            try {
+                b = Thumbs.get(this, f);
+            } catch (Throwable t) {
+                continue;
+            }
+            if (b == null) {
+                continue;
+            }
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setImageBitmap(b);
+            iv.setBackground(Ui.round(Ui.SURF2, Ui.dp(this, 12)));
+            iv.setOnClickListener(v -> openRecordings());
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.dp(this, 104),
+                    Ui.dp(this, 59));
+            if (shown > 0) {
+                lp.leftMargin = Ui.dp(this, 8);
+            }
+            recentStrip.addView(iv, lp);
+            shown++;
+        }
+        if (shown == 0) {
+            TextView none = Ui.text(this, "No clips yet — press Start and the first batch "
+                    + "appears within a minute.", 10f, Ui.DIM);
+            recentStrip.addView(none);
+        }
     }
 
     /**
@@ -270,7 +402,8 @@ public class MainActivity extends Activity {
         // TextureView throws on setBackgroundDrawable ("doesn't support displaying a background
         // drawable"), so the placeholder colour goes on a frame behind it.
         android.widget.FrameLayout box = new android.widget.FrameLayout(this);
-        box.setBackgroundColor(0xFF15120F);
+        box.setBackground(Ui.round(0xFF15120F, Ui.dp(this, 16)));
+        box.setClipToOutline(true);
         TextureView v = new TextureView(this);
         v.setOpaque(true);
         v.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
@@ -812,6 +945,7 @@ public class MainActivity extends Activity {
     private void render() {
         boolean rec = isRecording();
         lastRunning = rec;
+        refreshRecent();
         applyPreviewVisibility();
 
         boolean wantSound = prefs.getBoolean("audio", true);
@@ -867,8 +1001,19 @@ public class MainActivity extends Activity {
                 long s = Math.max(0, (System.currentTimeMillis() - DashcamService.startedAt) / 1000);
                 timerText.setText(String.format(Locale.US, "%02d:%02d:%02d",
                         s / 3600, (s % 3600) / 60, s % 60));
+                if (recTile != null) {
+                    recTile.setText(String.format(Locale.US, "%d:%02d", s / 60, s % 60));
+                }
             } else {
                 timerText.setText("");
+                if (recTile != null) {
+                    recTile.setText("—");
+                }
+            }
+            if (camsLabel != null) {
+                String mode = prefs.getString("mode", "back");
+                camsLabel.setText("both".equals(mode) ? "rear + front"
+                        : "front".equals(mode) ? "front camera" : "rear camera");
             }
 
             try {
@@ -878,6 +1023,19 @@ public class MainActivity extends Activity {
                 subText.setText("Keeping the last " + prefs.getInt("retention", 15) + " min  ·  "
                         + st.optLong("segments", 0) + " batches  ·  " + mb + " MB"
                         + (lockedClips > 0 ? "  ·  " + lockedClips + " locked" : ""));
+                if (clipsTile != null) {
+                    clipsTile.setText(String.valueOf(st.optLong("segments", 0)));
+                }
+                if (freeTile != null) {
+                    try {
+                        android.os.StatFs fs = new android.os.StatFs(
+                                Storage.writeDir(MainActivity.this).getAbsolutePath());
+                        long gb = fs.getAvailableBytes() / (1024L * 1024 * 1024);
+                        freeTile.setText(gb >= 1 ? gb + " GB"
+                                : (fs.getAvailableBytes() / (1024 * 1024)) + " MB");
+                    } catch (Throwable ignored) {
+                    }
+                }
                 String err = st.optString("error", "");
                 boolean low = st.optBoolean("low_space", false);
                 if (!err.isEmpty()) {

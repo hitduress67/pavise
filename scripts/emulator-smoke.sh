@@ -224,6 +224,7 @@ echo "mp4 files visible to shell: ${COUNT:-unknown}, directory size: ${SIZE:-unk
 FAIL=0
 if [ "${PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${RESUME_FAIL:-0}" = "1" ]; then FAIL=1; fi
+if [ "${LISTING_FAIL:-0}" = "1" ]; then FAIL=1; fi
 # The live preview is a separate engine; if it never starts, the user sees two black
 # rectangles, which is one of the things that made the app look broken on a phone.
 PREVIEW=$(cat pavise-*.txt 2>/dev/null | grep -c "engine start.*preview=true" || true)
@@ -272,6 +273,33 @@ if [ "${COUNT:-0}" -ge 1 ] && [ "${SIZE:-0}" -lt 20 ]; then
   echo "FAIL: recordings are suspiciously small — the encoder wrote no frames"
   FAIL=1
 fi
+
+say "the recordings list must show frames and offer delete"
+adb shell am force-stop "$PKG" >/dev/null 2>&1
+adb shell am start -W -n "$PKG/.RecordingsActivity" >/dev/null 2>&1
+sleep 5
+adb exec-out screencap -p > screenshot-4-recordings.png
+adb root >/dev/null 2>&1 && sleep 2
+THUMBS=$(adb shell "ls /data/data/$PKG/files/thumbs 2>/dev/null | wc -l" | tr -d '\r')
+echo "clip thumbnails:     ${THUMBS:-0} cached"
+if [ "${THUMBS:-0}" -lt 1 ]; then
+  echo "FAIL: no clip thumbnails were generated for the recordings list"
+  LISTING_FAIL=1
+fi
+adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
+adb pull /sdcard/ui.xml /tmp/ui-rec.xml >/dev/null 2>&1
+for WANT in Delete Play; do
+  if grep -q "text=\"$WANT\"" /tmp/ui-rec.xml 2>/dev/null; then
+    echo "PASS: the recordings row offers '$WANT'"
+  else
+    echo "FAIL: the recordings row has no '$WANT' button"
+    LISTING_FAIL=1
+  fi
+done
+adb shell am force-stop "$PKG" >/dev/null 2>&1
+adb shell am start -W -n "$PKG/.MainActivity" >/dev/null 2>&1
+sleep 6
+dump_logcat relaunch
 
 say "the on-screen preview path (used when a phone shows a blank preview)"
 # Same engine, frames painted into an ImageView instead of a camera surface. This is the path a

@@ -295,6 +295,27 @@ public class SettingsActivity extends Activity {
         root.addView(look);
 
         // ---------- diagnostics
+        root.addView(Ui.sectionLabel(this, "ABOUT"));
+        LinearLayout about = Ui.card(this);
+        TextView aboutBtn = Ui.button(this, "About Pavise", Ui.TEXT);
+        aboutBtn.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(this, AboutActivity.class));
+            } catch (Throwable ignored) {
+            }
+        });
+        addTop(about, aboutBtn, 0);
+        final TextView updateBtn = Ui.button(this, "Check for updates", Ui.ACCENT);
+        updateBtn.setBackground(Ui.round(Ui.SURF2, Ui.dp(this, 14)));
+        updateBtn.setOnClickListener(v -> checkForUpdates(updateBtn));
+        addTop(about, updateBtn, 8);
+        TextView aboutHint = Ui.text(this,
+                "Pavise updates itself through Obtainium. This button only asks GitHub what the"
+                        + " latest release is.", 10f, Ui.DIM);
+        aboutHint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        about.addView(aboutHint);
+        root.addView(about);
+
         root.addView(Ui.sectionLabel(this, "DIAGNOSTICS"));
         LinearLayout diag = Ui.card(this);
         TextView diagBtn = Ui.button(this, "Run diagnostics", Ui.ACCENT);
@@ -323,6 +344,136 @@ public class SettingsActivity extends Activity {
      * The native engine mirrors its log to a file in the recording directory, so the
      * camera/encoder reasons travel with the report instead of needing adb.
      */
+    /**
+     * Ask GitHub for the latest release tag and compare it with what is installed.
+     *
+     * Deliberately a button and not a background poll: a dashcam that phones home unasked is
+     * not a dashcam anyone should install. Nothing is uploaded, and the only request carries no
+     * identity beyond a User-Agent.
+     */
+    private void checkForUpdates(final TextView button) {
+        final String installed = installedVersion();
+        button.setText("Checking…");
+        button.setEnabled(false);
+        new Thread(() -> {
+            String latest = null;
+            String url = AboutActivity.RELEASES;
+            String error = null;
+            java.net.HttpURLConnection c = null;
+            try {
+                c = (java.net.HttpURLConnection) new java.net.URL(
+                        "https://api.github.com/repos/hitduress67/pavise/releases/latest")
+                        .openConnection();
+                c.setRequestProperty("User-Agent", "Pavise/" + installed);
+                c.setRequestProperty("Accept", "application/vnd.github+json");
+                c.setConnectTimeout(8000);
+                c.setReadTimeout(8000);
+                int code = c.getResponseCode();
+                if (code != 200) {
+                    error = "GitHub answered " + code;
+                } else {
+                    java.io.InputStream in = c.getInputStream();
+                    java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+                    byte[] chunk = new byte[4096];
+                    int n;
+                    while ((n = in.read(chunk)) > 0) {
+                        buf.write(chunk, 0, n);
+                    }
+                    in.close();
+                    org.json.JSONObject o = new org.json.JSONObject(buf.toString("UTF-8"));
+                    latest = o.optString("tag_name", "");
+                    if (latest.startsWith("v")) {
+                        latest = latest.substring(1);
+                    }
+                    String html = o.optString("html_url", "");
+                    if (!html.isEmpty()) {
+                        url = html;
+                    }
+                }
+            } catch (Throwable t) {
+                error = t.getClass().getSimpleName() + (t.getMessage() == null
+                        ? "" : ": " + t.getMessage());
+            } finally {
+                if (c != null) {
+                    try {
+                        c.disconnect();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            final String found = latest;
+            final String err = error;
+            final String page = url;
+            runOnUiThread(() -> {
+                button.setText("Check for updates");
+                button.setEnabled(true);
+                if (err != null) {
+                    new AlertDialog.Builder(this)
+                            .setTitle("Could not check")
+                            .setMessage(err + "\n\nNo internet, or GitHub is unreachable. "
+                                    + "Obtainium will still pick updates up on its own.")
+                            .setPositiveButton("OK", null)
+                            .show();
+                    return;
+                }
+                if (found == null || found.isEmpty()) {
+                    new AlertDialog.Builder(this)
+                            .setTitle("Could not read the release")
+                            .setMessage("GitHub answered but reported no release tag.")
+                            .setPositiveButton("OK", null)
+                            .show();
+                    return;
+                }
+                boolean newer = compareVersions(found, installed) > 0;
+                new AlertDialog.Builder(this)
+                        .setTitle(newer ? "Version " + found + " is available"
+                                : "You are up to date")
+                        .setMessage("Installed: " + installed + "\nLatest release: " + found
+                                + (newer ? "\n\nObtainium installs it for you. To install it "
+                                + "now, open the release page." : ""))
+                        .setPositiveButton(newer ? "Open release" : "OK",
+                                newer ? (d, w) -> {
+                                    try {
+                                        startActivity(new Intent(Intent.ACTION_VIEW,
+                                                android.net.Uri.parse(page)));
+                                    } catch (Throwable ignored) {
+                                    }
+                                } : null)
+                        .setNegativeButton(newer ? "Later" : null, null)
+                        .show();
+            });
+        }, "pavise-update-check").start();
+    }
+
+    private String installedVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    /** 1 when {@code a} is newer than {@code b}. Missing parts count as 0. */
+    private static int compareVersions(String a, String b) {
+        String[] pa = a.split("[.-]");
+        String[] pb = b.split("[.-]");
+        for (int i = 0; i < Math.max(pa.length, pb.length); i++) {
+            int x = 0, y = 0;
+            try {
+                x = i < pa.length ? Integer.parseInt(pa[i].replaceAll("[^0-9]", "")) : 0;
+            } catch (Throwable ignored) {
+            }
+            try {
+                y = i < pb.length ? Integer.parseInt(pb[i].replaceAll("[^0-9]", "")) : 0;
+            } catch (Throwable ignored) {
+            }
+            if (x != y) {
+                return x > y ? 1 : -1;
+            }
+        }
+        return 0;
+    }
+
     private void showDiagnostics() {
         final StringBuilder sb = new StringBuilder();
         sb.append("Pavise ").append(version()).append('\n');
@@ -454,7 +605,7 @@ public class SettingsActivity extends Activity {
         try {
             return NativeBridge.nativeVersion();
         } catch (Throwable t) {
-            return "0.13.0";
+            return "0.14.0";
         }
     }
 

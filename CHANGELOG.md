@@ -3,6 +3,36 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.14.0 — a screen worth opening, thumbnail clips, About and update checks
+
+**Main screen, rebuilt.** Preview-forward: the live view is bigger (172 dp), the camera mode is
+labelled, and there is one dominant control instead of a stack of cards. Under it: the two things
+people actually do while driving ("Keep this clip", "Save last 5 min"), three tiles that answer
+"how long, how many, how much space", and a strip of the newest clips as frames you can tap. The
+setup card only appears when something is genuinely wrong.
+
+**Recordings with frames and real delete.**
+
+- Every clip shows a frame from its own video (pulled a third of the way in — the first frame is
+  often black), cached as a small JPEG so scrolling costs nothing.
+- **Delete is a visible button on every row**, plus **Delete all** in the header that skips
+  protected clips and tells you how much space it freed.
+- Play / Share / Delete are one tap each instead of buried in a menu.
+
+**About and updates.**
+
+- **Settings → About Pavise**: version and build number, the repository, the release page, the
+  issue tracker, Obtainium instructions with a button that opens it, and the licence (GPL-3.0).
+- **Settings → Check for updates**: asks the GitHub releases API what the latest tag is and
+  compares it with what is installed. A button, never a background poll — a dashcam should not
+  phone home on its own. Only `INTERNET` was added for this.
+
+**Testing**
+
+- CI opens the recordings list, pulls a screenshot, and asserts that thumbnails were generated and
+  that the rows contain Delete and Play. The main screen is captured too, so a broken layout is
+  visible in the artifacts instead of only on a phone.
+
 ## 0.13.0 — recording recovers by itself
 
 From a Galaxy S23 FE on Android 16: ninety minutes of perfect one-minute segments, then
