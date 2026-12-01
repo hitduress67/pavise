@@ -182,6 +182,27 @@ public class SettingsActivity extends Activity {
                         + "overwritten it. Off by default.", 10f, Ui.DIM);
         impactHint.setPadding(0, Ui.dp(this, 8), 0, 0);
         rec.addView(impactHint);
+
+        TextView parkingLabel = Ui.fieldLabel(this, "Parking mode");
+        parkingLabel.setPadding(0, Ui.dp(this, 14), 0, 0);
+        rec.addView(parkingLabel);
+        Ui.Segmented segParking = new Ui.Segmented(this, new String[]{"Off", "On"},
+                prefs.getBoolean("parking_mode", false) ? 1 : 0,
+                i -> {
+                    prefs.edit().putBoolean("parking_mode", i == 1).apply();
+                    Toast.makeText(this, i == 1
+                            ? "Parking mode on — it slows a recording that is already running"
+                            : "Parking mode off", Toast.LENGTH_SHORT).show();
+                });
+        addTop(rec, segParking, 8);
+        TextView parkingHint = Ui.text(this,
+                "When the phone is still for a minute, plugged in to charge and the screen "
+                        + "is off, Pavise records at 5 fps instead of full speed to save battery. "
+                        + "It never starts recording on its own. Unplug it, move it or turn the "
+                        + "screen on and it returns to full speed.",
+                10f, Ui.DIM);
+        parkingHint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        rec.addView(parkingHint);
         root.addView(rec);
 
         // ---------- storage

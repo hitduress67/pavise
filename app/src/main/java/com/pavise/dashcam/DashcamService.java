@@ -49,6 +49,8 @@ public class DashcamService extends Service {
     public static volatile String thermalNote = "";
     /** Set when sound was requested but the microphone could not be used. */
     public static volatile String audioNote = "";
+    /** Set while parking mode holds the frame rate at 5 fps, so the UI can say so. */
+    public static volatile String parkingNote = "";
 
     public static volatile String recoveredNote = "";
     /** True when this session declared the microphone foreground-service type. */
@@ -75,6 +77,10 @@ public class DashcamService extends Service {
     private int retention = 15;
     private int segment = 60;
     private ImpactMonitor impact;
+    private Thread parking;
+    private volatile boolean watchingParking;
+    /** True while the engine is running at the parking frame rate. */
+    private volatile boolean parkingActive;
 
     // ------------------------------------------------------------ lifecycle
 
@@ -198,7 +204,10 @@ public class DashcamService extends Service {
             } catch (Throwable t) {
                 Log.w(TAG, "impact lock failed", t);
             }
-        });
+        }, true);
+        // Stillness is tracked whenever recording runs, even with impact lock off,
+        // so parking mode works when the user flips the setting mid-recording.
+        startParkingWatch();
 
         // STICKY: if the OS does reclaim us despite the foreground service, restart
         // rather than silently ending the loop.
@@ -289,7 +298,7 @@ public class DashcamService extends Service {
     }
 
     /** Start the engine once, with the parameters the user chose. */
-    private boolean startEngine() {
+    private synchronized boolean startEngine() {
         // Resolution, frame rate and bitrate come from the power profile: the encoder is
         // the dominant consumer, and 1080p30 costs roughly three times 720p24.
         String profile = getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
@@ -299,6 +308,14 @@ public class DashcamService extends Service {
             width = 1280; height = 720; fps = 24; bitrate = 6_000_000;
         } else if ("maximum".equals(profile)) {
             bitrate = 24_000_000;
+        }
+        if (parkingActive) {
+            // Parking mode: same resolution, same encoder, far fewer frames. The
+            // bitrate scales down with the frame rate so the files stay small;
+            // resolution is deliberately untouched — changing it would send the
+            // engine through its size-probe path on every transition.
+            fps = ParkingMode.PARKING_FPS;
+            bitrate = "efficient".equals(profile) ? 1_500_000 : 2_000_000;
         }
         try {
             // Whoever holds the camera for the live preview has to let go first, or the
@@ -410,7 +427,7 @@ public class DashcamService extends Service {
                         } catch (Throwable ignored) {
                         }
                         try {
-                            startInForeground("Loop buffer active", useMic);
+                            startInForeground(statusText(), useMic);
                         } catch (Throwable ignored) {
                         }
                     }
@@ -616,12 +633,131 @@ public class DashcamService extends Service {
         }
     }
 
+    // ------------------------------------------------------- parking mode
+
+    /**
+     * Parking mode, v1: low frame rate while the car is parked — see ParkingMode
+     * for the rule itself. The watcher only ever changes the frame rate of a
+     * recording that is already running: it never starts the service, never
+     * starts the engine from rest, and it stands down the moment the thermal
+     * guard or a stop takes the engine down (wantRecording / engineRunning()).
+     * No receiver and no manifest change: charging and screen state are read
+     * synchronously from the sticky battery intent and PowerManager.
+     */
+    private void startParkingWatch() {
+        if (watchingParking) return;
+        watchingParking = true;
+        parking = new Thread(() -> {
+            while (watchingParking && wantRecording) {
+                try {
+                    Thread.sleep(ParkingMode.TICK_MS);
+                } catch (InterruptedException e) {
+                    break;
+                }
+                if (!watchingParking || !wantRecording) break;
+                try {
+                    tickParking();
+                } catch (Throwable t) {
+                    Log.w(TAG, "parking tick failed", t);
+                }
+            }
+        }, "pavise-parking");
+        parking.start();
+    }
+
+    private void tickParking() {
+        boolean enabled = getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
+                .getBoolean("parking_mode", false);
+        boolean recording = engineRunning();
+        boolean charging = Battery.isCharging(this);
+        boolean screenOff = Battery.isScreenOff(this);
+        // No accelerometer, no stillness reading, no parking: fail closed.
+        long stillMs = impact != null ? impact.stillForMs() : 0;
+        ParkingMode.Verdict v = ParkingMode.evaluate(
+                enabled, recording, charging, screenOff, stillMs, parkingActive);
+        if (v.decision == ParkingMode.Decision.ENTER) {
+            applyParking(true, v.reason);
+        } else if (v.decision == ParkingMode.Decision.EXIT) {
+            applyParking(false, v.reason);
+        }
+    }
+
+    /** Notification text that says which frame rate the engine is running at. */
+    private String statusText() {
+        return parkingActive ? "Parking mode · 5 fps" : "Loop buffer active";
+    }
+
+    /**
+     * Switch the running engine between normal and parking frame rates.
+     *
+     * The engine only takes fps as a start-time config value, so the switch is
+     * an engine restart — the same stop/start the supervisor already does on
+     * recovery, and the same path the KILL_ENGINE test hook exercises. The
+     * restart closes the current segment cleanly (no .part left behind) and
+     * opens a new one; the cost is a short gap with no frames at each
+     * transition. The exit gap is the one that matters: it is typically a
+     * second or two on a warm camera, but the engine's frame probe allows up
+     * to 8 s, so "back to full speed within 2 s" is a target to measure on a
+     * real phone, not a guarantee of this design. Exit triggers (screen on,
+     * unplug) fire before the car moves, which is what makes the gap tolerable.
+     * Synchronized with startEngine(): the supervisor must not restart the
+     * engine with the old frame rate halfway through a transition, and a
+     * supervisor restart during parking must pick the parking frame rate up
+     * from parkingActive — which it does, because it goes through startEngine().
+     */
+    private synchronized void applyParking(boolean on, String reason) {
+        if (on == parkingActive) return;
+        if (!wantRecording || !engineRunning()) return;
+        parkingActive = on;
+        parkingNote = on ? "Parking mode · 5 fps" : "";
+        String line = on ? "parking mode on: " + reason : "parking mode off: " + reason;
+        Log.i(TAG, line);
+        try {
+            PaviseLog.note(line);
+        } catch (Throwable ignored) {
+        }
+        // `waiting` keeps the main screen on RECORDING across the gap, and the
+        // supervisor owns it from here if the restart fails and it has to retry.
+        waiting = true;
+        try {
+            NativeBridge.nativeStop();
+        } catch (Throwable t) {
+            Log.w(TAG, "parking transition: nativeStop failed", t);
+        }
+        if (wantRecording) {
+            startEngine();
+            try {
+                startInForeground(statusText(), useMic);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (engineRunning()) {
+            waiting = false;
+        }
+    }
+
+    private void stopParkingWatch() {
+        watchingParking = false;
+        parkingActive = false;
+        parkingNote = "";
+        if (parking != null) {
+            parking.interrupt();
+            parking = null;
+        }
+    }
+
     // ------------------------------------------------------------- teardown
 
     private void stopRecording() {
         waiting = false;
         migrating = false;
         stopThermalWatch();
+        stopParkingWatch();
+        // An in-flight parking transition holds the service monitor while it
+        // restarts the engine; wait for it before stopping, or it could
+        // restart the engine after this stop.
+        synchronized (this) {
+        }
         if (impact != null) {
             impact.stop();
             impact = null;
@@ -673,6 +809,11 @@ public class DashcamService extends Service {
     public void onDestroy() {
         wantRecording = false;
         waiting = false;
+        stopParkingWatch();
+        // See stopRecording(): let an in-flight parking transition finish
+        // before tearing the engine down.
+        synchronized (this) {
+        }
         if (isRunning) {
             try {
                 NativeBridge.nativeStop();
