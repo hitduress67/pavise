@@ -1,0 +1,36 @@
+name: Feature request
+description: Suggest something Pavise should do
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Pavise is a dashcam first. A request that fits the loop, the
+        evidence, or the drive is more likely to be built than one
+        that turns it into a different app.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: What should change, in plain language.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other ways to solve the same problem, including doing nothing.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I checked the existing issues to see if this was already suggested
+          required: false

@@ -182,7 +182,7 @@ public class RecordingsActivity extends Activity {
         titleRow.addView(when, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         if (isProtected(f)) {
-            TextView badge = Ui.text(this, "KEPT", 8f, Ui.ACCENT);
+            TextView badge = Ui.text(this, "KEPT", 8f, 0xFFFFFFFF);  // white on ACCENT_DK is 8.03:1; ACCENT text on ACCENT_DK was tone-on-tone. No Color import in this file — keep it that way.
             badge.setTypeface(Typeface.DEFAULT_BOLD);
             badge.setPadding(Ui.dp(this, 6), Ui.dp(this, 2), Ui.dp(this, 6), Ui.dp(this, 2));
             badge.setBackground(Ui.round(Ui.ACCENT_DK, Ui.dp(this, 8)));
@@ -218,7 +218,9 @@ public class RecordingsActivity extends Activity {
         TextView t = Ui.text(this, label, 11f, color);
         t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setSingleLine(true);
-        t.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8));
+        t.setPadding(Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14));
+        t.setMinimumHeight(Ui.dp(this, 48));
+        t.setBackground(Ui.round(Ui.SURF2, Ui.dp(this, 11), Ui.STROKE, Math.max(1, Ui.dp(this, 0.7f))));
         t.setOnClickListener(onClick);
         return t;
     }

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="512" height="512">
+  <!-- Pavise Logo B — dark / OLED variant. Bone shield outline + aperture ring, hexagonal outline + dot, pure black. -->
+  <rect width="1000" height="1000" fill="#000000"/>
+  <polygon points="145,165 855,165 855,615 701,775 500,855 299,775 145,615" fill="#EDE8E4"/>
+  <polygon points="166.3,185.1 833.7,185.1 833.7,608.1 688.9,758.5 500.0,833.7 311.1,758.5 166.3,608.1" fill="#000000"/>
+  <circle cx="500" cy="455" r="175" fill="#EDE8E4"/>
+  <circle cx="500" cy="455" r="147" fill="#000000"/>
+  <polygon points="576.4,455.0 538.2,521.2 461.8,521.2 423.6,455.0 461.8,388.8 538.2,388.8" fill="none" stroke="#EDE8E4" stroke-width="12"/>
+  <circle cx="500" cy="455" r="30" fill="#EDE8E4"/>
+</svg>

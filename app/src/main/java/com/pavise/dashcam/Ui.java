@@ -12,14 +12,15 @@ import android.widget.TextView;
 /** Small design system: colours, dp maths, cards and the segmented control. */
 final class Ui {
 
-    static final int BG = 0xFF0F0D0C;
-    static final int SURFACE = 0xFF1A1715;
-    static final int SURF2 = 0xFF221E1C;
-    static final int STROKE = 0xFF2E2926;
+    static final int BG = 0xFF000000;
+    static final int SURFACE = 0xFF0A0A0A;
+    static final int SURF2 = 0xFF121212;
+    static final int STROKE = 0xFF2A2A2A;
     static final int ACCENT = 0xFFE2622B;
+    static final int ACCENT_FILL = 0xFFC24E1F;
     static final int ACCENT_DK = 0xFF8C3412;
-    static final int TEXT = 0xFFEDE8E4;
-    static final int DIM = 0xFF9A908A;
+    static final int TEXT = 0xFFF5F2EF;
+    static final int DIM = 0xFFA8A29C;
     static final int AMBER = 0xFFE8A33D;
 
     static final float MARGIN = 18f;   // page margin
@@ -89,7 +90,8 @@ final class Ui {
         TextView b = text(c, label, 12f, textColor);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setGravity(Gravity.CENTER);
-        b.setPadding(0, dp(c, 10), 0, dp(c, 10));
+        b.setPadding(0, dp(c, 14), 0, dp(c, 14));
+        b.setMinimumHeight(dp(c, 48));
         b.setBackground(round(SURF2, dp(c, 11), STROKE, Math.max(1, dp(c, 0.7f))));
         return b;
     }
@@ -117,7 +119,8 @@ final class Ui {
             for (int i = 0; i < labels.length; i++) {
                 TextView t = text(c, labels[i], 12f, DIM);
                 t.setGravity(Gravity.CENTER);
-                t.setPadding(0, dp(c, 9), 0, dp(c, 9));
+                t.setPadding(0, dp(c, 14), 0, dp(c, 14));
+                t.setMinimumHeight(dp(c, 40));
                 LinearLayout.LayoutParams lp =
                         new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
                 t.setLayoutParams(lp);
@@ -140,7 +143,7 @@ final class Ui {
                 if (i == idx) {
                     t.setTextColor(Color.WHITE);
                     t.setTypeface(Typeface.DEFAULT_BOLD);
-                    t.setBackground(round(ACCENT, dp(c, 9)));
+                    t.setBackground(round(ACCENT_FILL, dp(c, 9)));
                 } else {
                     t.setTextColor(DIM);
                     t.setTypeface(Typeface.DEFAULT);

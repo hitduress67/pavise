@@ -1,11 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Parent is Theme.Material (the dark base — Theme.Material.Light is the
+         light one), so dialogs already inherit dark chrome. The alertDialogTheme
+         below pins that explicitly; do not "fix" the parent to a light theme. -->
     <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:colorPrimary">#E2622B</item>
-        <item name="android:colorPrimaryDark">#12100F</item>
+        <item name="android:colorPrimaryDark">#000000</item>
         <item name="android:colorAccent">#E2622B</item>
-        <item name="android:windowBackground">#0F0D0C</item>
-        <item name="android:statusBarColor">#12100F</item>
-        <item name="android:navigationBarColor">#12100F</item>
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:alertDialogTheme">@android:style/Theme.Material.Dialog.Alert</item>
     </style>
 </resources>
