@@ -310,9 +310,6 @@ impl Seg {
         // dies, the index is what lets a future repair rebuild the moov
         // atom — without it the mdat in a .part file is an unordered bag
         // of bytes. Best-effort: a segment without an index still records.
-        let idx = File::create(path.with_extension("idx"))
-            .ok()
-            .map(BufWriter::new);
         let muxer = AMediaMuxer_new(file.as_raw_fd(), OutputFormat::AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
         if muxer.is_null() {
             let _ = fs::remove_file(&path);
@@ -339,6 +336,15 @@ impl Seg {
             let _ = fs::remove_file(path.with_extension("idx"));
             return None;
         }
+        // Stage 2 (repair): write the 64-byte .idx header + codec config now
+        // that the muxer tracks are known, so a killed segment stays
+        // repairable. Best-effort: on failure record without an index rather
+        // than failing the segment. Verified against live Seg::write at
+        // 77c5178: records are little-endian (track u32, pts i64 us, size
+        // u32, flags u32) and pts is rebased microseconds. The csd/width
+        // extraction below uses AMediaFormat_getBuffer/getInt32, which no
+        // other code in the tree used before — CI must compile this.
+        let idx = write_idx_with_header(&path, v as u32, atrack, vfmt, afmt);
         Some(Seg {
             muxer,
             vtrack: v as usize,
@@ -423,6 +429,87 @@ impl Seg {
                 .unwrap_or("")
                 .to_string();
         }
+    }
+}
+
+
+/// Stage 2 (repair): create the `.idx` sidecar and write its header + codec
+/// config before the first sample record. `vfmt`/`afmt` are the encoder
+/// output formats (video `csd-0`/`csd-1`, audio `csd-0`); width/height come
+/// from `vfmt`, sample rate/channels are the constants `AudioIn` configured.
+/// Returns `None` (record without an index) if anything fails, deleting any
+/// partial header so a later repair never mistakes it for a valid index.
+unsafe fn write_idx_with_header(
+    path: &Path,
+    vtrack: u32,
+    atrack: usize,
+    vfmt: *mut AMediaFormat,
+    afmt: *mut AMediaFormat,
+) -> Option<BufWriter<File>> {
+    let mut f = File::create(path.with_extension("idx")).ok()?;
+    let audio_track = if atrack == NO_TRACK {
+        crate::repair::NO_TRACK
+    } else {
+        atrack as u32
+    };
+    let (sample_rate, channels) = if afmt.is_null() {
+        (0, 0)
+    } else {
+        (AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)
+    };
+    let header = crate::repair::IdxHeader::new(
+        vtrack,
+        audio_track,
+        fmt_i32(vfmt, "width").max(0) as u32,
+        fmt_i32(vfmt, "height").max(0) as u32,
+        sample_rate as u32,
+        channels as u32,
+    );
+    let csd0 = fmt_csd(vfmt, "csd-0");
+    let csd1 = fmt_csd(vfmt, "csd-1");
+    let audio_csd = fmt_csd(afmt, "csd-0");
+    if crate::repair::write_idx_header(&mut f, &header, &csd0, &csd1, &audio_csd).is_err() {
+        let _ = fs::remove_file(path.with_extension("idx"));
+        return None;
+    }
+    Some(BufWriter::new(f))
+}
+
+/// Read a `csd-*` byte buffer out of an `AMediaFormat`, or empty when absent.
+unsafe fn fmt_csd(fmt: *mut AMediaFormat, key: &str) -> Vec<u8> {
+    if fmt.is_null() {
+        return Vec::new();
+    }
+    let name = match CString::new(key) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let mut buf: *mut c_void = std::ptr::null_mut();
+    let mut size: usize = 0;
+    if AMediaFormat_getBuffer(fmt, name.as_ptr(), &mut buf, &mut size)
+        && !buf.is_null()
+        && size > 0
+    {
+        std::slice::from_raw_parts(buf as *const u8, size).to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Read an `i32` out of an `AMediaFormat`, or 0 when absent.
+unsafe fn fmt_i32(fmt: *mut AMediaFormat, key: &str) -> i32 {
+    if fmt.is_null() {
+        return 0;
+    }
+    let name = match CString::new(key) {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+    let mut out: i32 = 0;
+    if AMediaFormat_getInt32(fmt, name.as_ptr(), &mut out) {
+        out
+    } else {
+        0
     }
 }
 
@@ -638,6 +725,15 @@ impl Recorder {
     ) -> Result<Recorder, String> {
         if let Err(e) = fs::create_dir_all(&dir) {
             return Err(format!("cannot create output dir: {}", e));
+        }
+        // Stage 2 (repair): rebuild any `.part` stashed in `Recovered/` by a
+        // previous killed run, before recording starts. Never deletes a file
+        // it could not save. NOTE: `Stats.recovered_parts` already counts
+        // *stashed* parts (see `run_camera`); repaired clips are deliberately
+        // NOT added to it here, to avoid double-counting — see PR body.
+        let repair_report = crate::repair::repair_recovered(&dir);
+        for line in repair_report.log_lines() {
+            log::info(line);
         }
         let cams = cams::enumerate();
         if cams.is_empty() {

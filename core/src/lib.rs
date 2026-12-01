@@ -11,6 +11,10 @@ mod util;
 /// calls), so it is unit-tested on the host like `util`.
 mod audio;
 
+/// Moov rebuilder for stashed `.part` files. Std-only, host-tested like
+/// `util`/`audio`; the sweep is called from `Recorder::start` in `rec`.
+mod repair;
+
 #[cfg(target_os = "android")]
 mod log;
 
