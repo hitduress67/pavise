@@ -17,8 +17,8 @@
         android:shortcutId="start"
         android:enabled="true"
         android:icon="@mipmap/ic_launcher_arctic_dark"
-        android:shortcutShortLabel="Start recording"
-        android:shortcutLongLabel="Start recording">
+        android:shortcutShortLabel="@string/shortcut_start"
+        android:shortcutLongLabel="@string/shortcut_start_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.pavise.dashcam"
@@ -31,8 +31,8 @@
         android:shortcutId="start_front"
         android:enabled="true"
         android:icon="@mipmap/ic_launcher_arctic_dark"
-        android:shortcutShortLabel="Front camera"
-        android:shortcutLongLabel="Record with the front camera">
+        android:shortcutShortLabel="@string/shortcut_front"
+        android:shortcutLongLabel="@string/shortcut_front_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.pavise.dashcam"
@@ -46,8 +46,8 @@
         android:shortcutId="start_both"
         android:enabled="true"
         android:icon="@mipmap/ic_launcher_arctic_dark"
-        android:shortcutShortLabel="Both cameras"
-        android:shortcutLongLabel="Record with both cameras">
+        android:shortcutShortLabel="@string/shortcut_both"
+        android:shortcutLongLabel="@string/shortcut_both_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.pavise.dashcam"
