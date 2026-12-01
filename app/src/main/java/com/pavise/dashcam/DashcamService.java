@@ -316,6 +316,8 @@ public class DashcamService extends Service {
             cfg.put("bitrate", bitrate);
             cfg.put("fps", fps);
             cfg.put("audio", recAudio);
+            cfg.put("timestamp_overlay", getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
+                    .getBoolean("timestamp_overlay", false));
             cfg.put("max_age_days", recMaxAge);
             File dir = Storage.writeDir(this);
             boolean ok = NativeBridge.nativeStart(cfg.toString(), dir.getAbsolutePath());

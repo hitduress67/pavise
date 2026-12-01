@@ -109,6 +109,19 @@ public class SettingsActivity extends Activity {
                 i -> prefs.edit().putBoolean("audio", i == 0).apply());
         addTop(rec, segAudio, 8);
 
+        TextView tsLabel = Ui.fieldLabel(this, "Timestamp on video");
+        tsLabel.setPadding(0, Ui.dp(this, 14), 0, 0);
+        rec.addView(tsLabel);
+        Ui.Segmented segTs = new Ui.Segmented(this, new String[]{"Off", "On"},
+                prefs.getBoolean("timestamp_overlay", false) ? 1 : 0,
+                i -> prefs.edit().putBoolean("timestamp_overlay", i == 1).apply());
+        addTop(rec, segTs, 8);
+        TextView tsHint = Ui.text(this,
+                "Burns the date and time into the video once the compositing pass lands. Off by default; takes effect on the next recording.",
+                10f, Ui.DIM);
+        tsHint.setPadding(0, Ui.dp(this, 8), 0, 0);
+        rec.addView(tsHint);
+
         batchBtn = Ui.button(this, "", Ui.TEXT);
         batchBtn.setOnClickListener(v -> cycleBatch());
         addTop(rec, labelled("Batch duration", batchBtn), 14);
