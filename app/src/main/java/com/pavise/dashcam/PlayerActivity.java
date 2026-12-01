@@ -38,13 +38,13 @@ public class PlayerActivity extends Activity {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView back = Ui.text(this, "‹ Back", 13f, 0xFFBDBDBD);
+        TextView back = Ui.text(this, "‹ Back", 13f, Ui.DIM);
         back.setPadding(0, Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8));
         back.setOnClickListener(v -> finish());
         header.addView(back);
 
         String title = getIntent().getStringExtra(EXTRA_TITLE);
-        TextView name = Ui.text(this, title == null ? "Recording" : title, 15f, 0xFFFFFFFF);
+        TextView name = Ui.text(this, title == null ? "Recording" : title, 15f, Ui.TEXT);
         name.setTypeface(Typeface.DEFAULT_BOLD);
         header.addView(name, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
