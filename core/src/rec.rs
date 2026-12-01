@@ -1064,6 +1064,67 @@ impl Session {
     }
 }
 
+/// A throwaway camera output used only by the live preview.
+///
+/// Two jobs: make the preview session configurable on HALs that refuse a session whose
+/// only output is a SurfaceView (the emulator's does), and count frames so the engine can
+/// say whether the preview is actually delivering pictures. Frames are dropped on arrival,
+/// so this costs a buffer copy and nothing else — no encode, no file.
+struct PreviewReader {
+    reader: *mut AImageReader,
+    /// Owned by the reader; never released here.
+    window: *mut ANativeWindow,
+    frames: std::sync::atomic::AtomicU64,
+}
+
+const FORMAT_YUV_420_888: i32 = 0x23;
+
+impl PreviewReader {
+    unsafe fn open(cam_id: &str, want_w: i32, want_h: i32) -> Option<PreviewReader> {
+        // Deliberately small: this stream exists to satisfy the HAL, not to be looked at.
+        let (w, h) = crate::cams::pick_size(cam_id, want_w.min(640), want_h.min(480))
+            .unwrap_or((640, 480));
+        let mut reader: *mut AImageReader = std::ptr::null_mut();
+        if AImageReader_new(w, h, FORMAT_YUV_420_888, 2, &mut reader).0 != 0 || reader.is_null() {
+            log::warn("preview: no helper ImageReader — trying a surface-only session");
+            return None;
+        }
+        let mut win: *mut ANativeWindow = std::ptr::null_mut();
+        if AImageReader_getWindow(reader, &mut win).0 != 0 || win.is_null() {
+            log::warn("preview: ImageReader has no window");
+            AImageReader_delete(reader);
+            return None;
+        }
+        log::info(&format!("preview: helper output {}x{} YUV_420_888", w, h));
+        Some(PreviewReader {
+            reader,
+            window: win,
+            frames: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Take every available image and drop it. Cheap, and it keeps the queue from stalling
+    /// the camera (an output that nobody drains stops the whole session).
+    unsafe fn drain(&self) {
+        loop {
+            let mut img: *mut AImage = std::ptr::null_mut();
+            if AImageReader_acquireLatestImage(self.reader, &mut img).0 != 0 || img.is_null() {
+                return;
+            }
+            AImage_delete(img);
+            self.frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn count(&self) -> u64 {
+        self.frames.load(Ordering::Relaxed)
+    }
+
+    unsafe fn close(self) {
+        AImageReader_delete(self.reader);
+    }
+}
+
 unsafe fn run_camera(
     cfg: &Cfg,
     cam_id: &str,
@@ -1110,6 +1171,17 @@ unsafe fn run_camera(
                 }
             }
         }
+
+        // A session whose only output is a SurfaceView does not configure on every HAL —
+        // the emulator's refuses it outright, and the result is a black rectangle with no
+        // error anywhere. Give the session a second, real output: an ImageReader small
+        // enough to be free, whose frames we drop. It also gives the engine a frame
+        // counter, which is the only honest way to say the preview is alive.
+        let reader = PreviewReader::open(cam_id, cfg.width, cfg.height);
+        let reader_win = reader
+            .as_ref()
+            .map(|r| r.window)
+            .unwrap_or(std::ptr::null_mut());
         // The Activity attaches its surface before starting the engine, so the dirty flag
         // is already set. Consume it here or the brand-new session is torn down and
         // rebuilt in the first loop iteration, which on a real HAL costs a frame or two
@@ -1117,12 +1189,15 @@ unsafe fn run_camera(
         let _ = preview.take_dirty();
         let mut sess = match Session::build(
             dev,
-            std::ptr::null_mut(),
+            reader_win,
             preview.current(),
             ACameraDevice_request_template::TEMPLATE_PREVIEW,
         ) {
             Some(s) => s,
             None => {
+                if let Some(r) = reader {
+                    r.close();
+                }
                 ACameraDevice_close(dev);
                 ACameraManager_delete(mgr);
                 return Err("preview session setup failed".into());
@@ -1130,19 +1205,30 @@ unsafe fn run_camera(
         };
         let started = sess.start_repeating() == 0;
         if started {
+            let mut last_report = std::time::Instant::now();
             while !stop.load(Ordering::Acquire) {
                 // 50 ms: a preview only has to service camera callbacks and surface
                 // swaps, so there is no reason to wake twenty times a second.
                 ALooper_pollOnce(50, std::ptr::null_mut(), std::ptr::null_mut(),
                                  std::ptr::null_mut());
+                if let Some(r) = reader.as_ref() {
+                    r.drain();
+                    if last_report.elapsed().as_secs() >= 5 {
+                        last_report = std::time::Instant::now();
+                        log::info(&format!("preview: {} frames delivered", r.count()));
+                    }
+                }
                 if preview.take_dirty() {
-                    if !sess.rebuild(dev, std::ptr::null_mut(), preview.current()) {
+                    if !sess.rebuild(dev, reader_win, preview.current()) {
                         break;
                     }
                 }
             }
         }
         sess.close();
+        if let Some(r) = reader {
+            r.close();
+        }
         ACameraDevice_close(dev);
         ACameraManager_delete(mgr);
         return if started { Ok(()) } else { Err("preview rejected".into()) };
