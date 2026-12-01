@@ -9,6 +9,7 @@
 #                                  # needs PLAY_KEYSTORE=<upload keystore> (+ PLAY_KS_PASS)
 #                                  # unless SIGN=0. The GitHub release.keystore must
 #                                  # never sign a Play APK.
+#   ./build.sh && scripts/build_aab.sh   # Play .aab from the same build
 #
 # Requires: SDK platform android-36, build-tools 35+ (zipalign -P 16), NDK r28+
 # (16 KB page alignment is the default there). The script also passes
@@ -127,6 +128,45 @@ MANIFEST="$OUT/manifest-$FLAVOUR.xml"
 python3 "$ROOT/scripts/make-manifest.py" --flavour "$FLAVOUR" \
   --in "$APP/AndroidManifest.xml" --out "$MANIFEST"
 
+if [ "$FLAVOUR" = play ]; then
+  # Stage a second, fully-rewritten Play manifest at build/play/ for the
+  # tools that need the final identity in plain XML: scripts/check_play.py
+  # (which asserts package com.pavise.dashcam.play) and scripts/build_aab.sh
+  # (which links the staged manifest with --proto-format). This is derived
+  # from the make-manifest.py output above, not a second hand-maintained
+  # rewrite: package + qualified component names only; the permission
+  # stripping and authority rewrite already happened in make-manifest.py
+  # and are asserted here, not repeated.
+  mkdir -p "$OUT/play"
+  python3 - "$MANIFEST" "$OUT/play/AndroidManifest.xml" <<'EOF'
+import re, sys
+src, dst = sys.argv[1], sys.argv[2]
+text = open(src, encoding="utf-8").read()
+def sub_once(pattern, repl, text, what):
+    new, n = re.subn(pattern, repl, text)
+    assert n == 1, f"Play staging: {what} not found exactly once in manifest"
+    return new
+assert "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" not in text, \
+    "Play staging: forbidden permission survived make-manifest.py"
+assert 'android:authorities="com.pavise.dashcam.play.files"' in text, \
+    "Play staging: provider authority was not rewritten by make-manifest.py"
+assert 'android:targetSdkVersion="36"' in text, \
+    "Play staging: targetSdk is not 36"
+# 1. Package identity.
+text = sub_once(r'package="com\.pavise\.dashcam"',
+                'package="com.pavise.dashcam.play"', text, "package")
+# 2. Relative component names (".MainActivity", targetActivity,
+#    parentActivityName, ...) resolve against the manifest package, so
+#    qualify them with the real Java package. (The APK link below relies on
+#    --rename-manifest-package for the same effect; qualifying here makes
+#    the staged manifest correct on its own for check_play.py / build_aab.sh
+#    regardless of aapt2's rename semantics.)
+text = re.sub(r'"\.', '"com.pavise.dashcam.', text)
+open(dst, "w", encoding="utf-8").write(text)
+EOF
+  echo "    Play manifest staged at $OUT/play/AndroidManifest.xml"
+fi
+
 echo "==> aapt2 compile"
 "$BT/aapt2" compile --dir "$APP/res" -o "$OUT/compiled/res.zip"
 
@@ -225,6 +265,9 @@ if [ "$FLAVOUR" = play ] && [ "${SIGN:-1}" != "0" ]; then
       exit 1 ;;
   esac
   [ -f "$KEYSTORE" ] || { echo "PLAY_KEYSTORE not found: $KEYSTORE" >&2; exit 1; }
+  KS_PASS="${PLAY_KS_PASS:-}"
+  [ -n "$KS_PASS" ] || { echo "PLAY_KS_PASS is required for the Play flavour" >&2; exit 1; }
+  KS_ALIAS="${PLAY_KS_ALIAS:-pavise-play}"
 fi
 
 if [ "${SIGN:-1}" = "0" ]; then
@@ -268,6 +311,11 @@ if [ "$FLAVOUR" = play ]; then
   fi
 fi
 "$BT/zipalign" -c -P 16 -v 4 "$APK" >/dev/null && echo "    zipalign: ok (16 KB .so alignment)"
+
+if [ "$FLAVOUR" = play ]; then
+  echo "==> Play policy gate"
+  python3 "$ROOT/scripts/check_play.py" --apk "$APK" --manifest "$OUT/play/AndroidManifest.xml"
+fi
 
 echo "==> done: $APK"
 ls -lh "$APK"
