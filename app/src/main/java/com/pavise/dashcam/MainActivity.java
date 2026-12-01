@@ -115,18 +115,22 @@ public class MainActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView mark = Ui.text(this, "PAVISE", 24f, Ui.ACCENT);
+        TextView mark = Ui.text(this, "PAVISE", 20f, Ui.ACCENT);
         mark.setTypeface(Typeface.DEFAULT_BOLD);
         header.addView(mark, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView recordingsLink = Ui.text(this, "Recordings", 12f, Ui.DIM);
-        recordingsLink.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10));
+        recordingsLink.setPadding(Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14));
+        recordingsLink.setMinimumHeight(Ui.dp(this, 48));
+        recordingsLink.setMinimumWidth(Ui.dp(this, 48));
         recordingsLink.setOnClickListener(v -> openRecordings());
         header.addView(recordingsLink);
 
         TextView settingsLink = Ui.text(this, "Settings", 12f, Ui.DIM);
-        settingsLink.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        settingsLink.setPadding(Ui.dp(this, 14), Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        settingsLink.setMinimumHeight(Ui.dp(this, 48));
+        settingsLink.setMinimumWidth(Ui.dp(this, 48));
         settingsLink.setOnClickListener(v ->
                 startActivity(new Intent(this, SettingsActivity.class)));
         header.addView(settingsLink);
@@ -175,15 +179,15 @@ public class MainActivity extends Activity {
         root.addView(status, stLp);
 
         dot = new View(this);
-        status.addView(dot, new LinearLayout.LayoutParams(Ui.dp(this, 10), Ui.dp(this, 10)));
-        stateText = Ui.text(this, "IDLE", 12f, Ui.DIM);
+        status.addView(dot, new LinearLayout.LayoutParams(Ui.dp(this, 14), Ui.dp(this, 14)));
+        stateText = Ui.text(this, "IDLE", 14f, Ui.DIM);
         stateText.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         slp.leftMargin = Ui.dp(this, 10);
         status.addView(stateText, slp);
-        timerText = Ui.text(this, "", 15f, Ui.TEXT);
-        timerText.setTypeface(Typeface.MONOSPACE);
+        timerText = Ui.text(this, "", 22f, Ui.TEXT);
+        timerText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         status.addView(timerText);
 
         subText = Ui.text(this, "", 11f, Ui.DIM);
@@ -292,12 +296,13 @@ public class MainActivity extends Activity {
     }
 
     private TextView quickButton(String title, String hint) {
-        TextView t = Ui.text(this, title, 12f, Ui.TEXT);
+        TextView t = Ui.text(this, title, 14f, Ui.TEXT);
         t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setGravity(Gravity.CENTER);
         t.setBackground(Ui.round(Ui.SURFACE, Ui.dp(this, 14), Ui.STROKE,
                 Math.max(1, Ui.dp(this, 0.7f))));
-        t.setPadding(Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14));
+        t.setPadding(Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16));
+        t.setMinimumHeight(Ui.dp(this, 48));
         t.setContentDescription(hint);
         return t;
     }
@@ -407,7 +412,7 @@ public class MainActivity extends Activity {
         // TextureView throws on setBackgroundDrawable ("doesn't support displaying a background
         // drawable"), so the placeholder colour goes on a frame behind it.
         android.widget.FrameLayout box = new android.widget.FrameLayout(this);
-        box.setBackground(Ui.round(0xFF15120F, Ui.dp(this, 16)));
+        box.setBackground(Ui.round(Ui.BG, Ui.dp(this, 16)));
         box.setClipToOutline(true);
         TextureView v = new TextureView(this);
         v.setOpaque(true);
@@ -962,11 +967,11 @@ public class MainActivity extends Activity {
             setupCard.setVisibility(View.VISIBLE);
         }
 
-        dot.setBackground(Ui.round(rec ? Ui.ACCENT : Ui.STROKE, Ui.dp(this, 6)));
+        dot.setBackground(Ui.round(rec ? Ui.ACCENT : Ui.STROKE, Ui.dp(this, 7)));
         stateText.setText(rec ? "RECORDING" : "IDLE");
         stateText.setTextColor(rec ? Ui.ACCENT : Ui.DIM);
         primaryBtn.setText(rec ? "Stop recording" : "Start recording");
-        primaryBtn.setBackground(Ui.round(rec ? Ui.ACCENT_DK : Ui.ACCENT, Ui.dp(this, 18)));
+        primaryBtn.setBackground(Ui.round(rec ? Ui.ACCENT_DK : Ui.ACCENT_FILL, Ui.dp(this, 18)));
         protectTitle.setAlpha(rec ? 1f : 0.45f);
         protectSub.setAlpha(rec ? 1f : 0.45f);
 
