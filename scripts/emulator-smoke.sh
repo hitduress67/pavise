@@ -15,6 +15,12 @@
 #  1. Audio: a segment's audio track is now measured — duration within ~1 s of the
 #     video and a non-zero packet count — for back-only AND both-mode, both files.
 #     A silent audio track (mic never started) used to pass the old stream check.
+#     The workflow still boots the emulator with -no-audio, so until that flag is
+#     removed the workflow must set PAVISE_EMULATOR_NO_AUDIO=1: the log-line gate
+#     below only fires when the AAudio open itself fails, and a mic that opens but
+#     delivers nothing (the -no-audio null backend) would otherwise fail the run
+#     for want of a microphone the emulator was told not to have. Remove the env
+#     var together with -no-audio; on a run with audio it must be a hard check.
 #  2. Timestamp: when the build contains the EGL burn-in path, the log must show
 #     "EGL window surface attached" and must NOT show "timestamp overlay
 #     unavailable", and the stamp region of a pulled frame must contain white
@@ -84,6 +90,10 @@ check_audio_clip() {   # $1 = local mp4, $2 = label
   if ! [ -s "$file" ]; then
     echo "FAIL: $label — clip file missing, cannot check audio"
     AUDIO_FAIL=1; return 1
+  fi
+  if [ "${PAVISE_EMULATOR_NO_AUDIO:-0}" = "1" ]; then
+    echo "  WARN: $label — emulator started with -no-audio, audio duration check skipped (not a pass)"
+    return 0
   fi
   read -r VDUR ADUR APACK VPACK <<<"$(probe_clip "$file")"
   echo "  $label: video ${VDUR}s, audio ${ADUR}s, audio packets ${APACK}, video packets ${VPACK}"
@@ -470,8 +480,9 @@ echo "mp4 files visible to shell: ${COUNT:-unknown}, directory size: ${SIZE:-unk
 FAIL=0
 if [ "${PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${RESUME_FAIL:-0}" = "1" ]; then FAIL=1; fi
-if [ "${LISTING_FAIL:-0}" = "1" ]; then FAIL=1; fi
-if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
+# NOTE: LISTING_FAIL / ABOUT_FAIL are folded in at the end of the script, not
+# here — the recordings-list and About sections run after this block, so
+# folding them here could never fire and the checks silently never failed.
 # The live preview is a separate engine; if it never starts, the user sees two black
 # rectangles, which is one of the things that made the app look broken on a phone.
 PREVIEW=$(cat pavise-*.txt 2>/dev/null | grep -c "engine start.*preview=true" || true)
@@ -530,6 +541,8 @@ fi
 if ! echo "$TRACKS" | grep -q "video+audio"; then
   if grep -q "microphone unavailable" pavise-*.txt 2>/dev/null; then
     echo "WARN: no mic on this emulator — audio track not expected"
+  elif [ "${PAVISE_EMULATOR_NO_AUDIO:-0}" = "1" ]; then
+    echo "WARN: emulator started with -no-audio — audio track not expected"
   else
     echo "FAIL: segments were written without an audio track"
     FAIL=1
@@ -699,8 +712,14 @@ else
   FAIL=1
 fi
 
+# The recordings-list and About sections run after the assertions block above,
+# so their failures are folded in here, at the end, where they can actually fire.
+if [ "${LISTING_FAIL:-0}" = "1" ]; then FAIL=1; fi
+if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
+
 if [ "$FAIL" -ne 0 ]; then
   say "diagnosis"
+  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0}"
   grep -hE "Force finishing|ANR in|has died|Killing|crash" logcat-*.txt 2>/dev/null | head -20
   adb shell ls -laR "$DIR" 2>/dev/null | head -20
   exit 1
