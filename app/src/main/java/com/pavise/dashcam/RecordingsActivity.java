@@ -166,8 +166,8 @@ public class RecordingsActivity extends Activity {
         if (frame != null) {
             thumb.setImageBitmap(frame);
         }
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(Ui.dp(this, 104),
-                Ui.dp(this, 59));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(Ui.dp(this, 96),
+                Ui.dp(this, 54));
         tlp.rightMargin = Ui.dp(this, 12);
         across.addView(thumb, tlp);
 
@@ -196,16 +196,20 @@ public class RecordingsActivity extends Activity {
         meta.setPadding(0, Ui.dp(this, 3), 0, Ui.dp(this, 4));
         right.addView(meta);
 
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.addView(smallButton("Play", Ui.ACCENT, v -> play(f)));
-        buttons.addView(smallButton("Share", Ui.DIM, v -> share(f)));
-        buttons.addView(smallButton("Delete", Ui.AMBER, v -> confirmDelete(f)));
-        right.addView(buttons);
-
         across.addView(right, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         card.addView(across);
+
+        // The buttons get their own row: squeezed beside a thumbnail on a narrow phone the word
+        // "Delete" wraps to one letter per line.
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.END);
+        buttons.setPadding(0, Ui.dp(this, 6), 0, 0);
+        buttons.addView(smallButton("Play", Ui.ACCENT, v -> play(f)));
+        buttons.addView(smallButton("Share", Ui.DIM, v -> share(f)));
+        buttons.addView(smallButton("Delete", Ui.AMBER, v -> confirmDelete(f)));
+        card.addView(buttons);
         card.setOnClickListener(v -> play(f));
         return card;
     }
@@ -213,7 +217,8 @@ public class RecordingsActivity extends Activity {
     private TextView smallButton(String label, int color, View.OnClickListener onClick) {
         TextView t = Ui.text(this, label, 11f, color);
         t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
+        t.setSingleLine(true);
+        t.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8));
         t.setOnClickListener(onClick);
         return t;
     }
