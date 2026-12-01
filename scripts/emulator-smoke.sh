@@ -10,8 +10,9 @@
 # by the time the tap lands, its logcat is the only way to explain why.
 set -uo pipefail
 
-PKG=com.pavise.dashcam
-APK=$(ls dist/Pavise-*-x86_64.apk | head -1)
+PKG="${PKG:-com.pavise.dashcam}"
+FLAVOUR="${FLAVOUR:-github}"
+APK=$(ls dist/Pavise-*-$FLAVOUR-x86_64.apk | head -1)
 DIR="/sdcard/Android/data/$PKG/files/Dashcam"
 
 say() { printf '\n== %s\n' "$*"; }
@@ -46,11 +47,28 @@ done
 
 say "launch"
 adb logcat -c
-adb shell am start -W -n "$PKG/.MainActivity"
+# Fully-qualified activity: the Play package is com.pavise.dashcam.play but
+# the class stays com.pavise.dashcam.MainActivity (aapt2
+# --rename-manifest-package rewrites the manifest that way), so $PKG/.MainActivity
+# would resolve to a class that does not exist.
+adb shell am start -W -n "$PKG/com.pavise.dashcam.MainActivity"
 sleep 8
 adb exec-out screencap -p > screenshot-1-launch.png
 state "after launch"
 dump_logcat launch
+
+# Install-only mode (Play flavour): prove the Play APK installs, launches and
+# stays alive. No recording assertions — the GitHub leg already covers the
+# engine, and a second full record run doubles the emulator time. Assumes the
+# GitHub leg left the device idle when it finished.
+if [ "${1:-}" = "--install-only" ]; then
+  if [ -n "$(adb shell pidof "$PKG" 2>/dev/null)" ]; then
+    echo "PASS: $PKG installed and running (flavour $FLAVOUR)"
+    exit 0
+  fi
+  echo "FAIL: $PKG is not running after launch"
+  exit 1
+fi
 
 say "is the live preview showing a picture, or a flat rectangle?"
 # The app reads its own preview view back as a bitmap and logs the result. Counting frames
@@ -160,7 +178,7 @@ if ! tap_label "Start recording" "engine start.*preview=false"; then
   echo "      itself renders correctly in screenshot-1-launch.png."
   adb shell am force-stop "$PKG" >/dev/null 2>&1
   adb logcat -c
-  adb shell am start -W -n "$PKG/.MainActivity" --ez autostart true >/dev/null 2>&1
+  adb shell am start -W -n "$PKG/com.pavise.dashcam.MainActivity" --ez autostart true >/dev/null 2>&1
   for _ in $(seq 1 12); do
     sleep 2
     if adb logcat -d -s Pavise:V 2>/dev/null | grep -q "engine start.*preview=false"; then break; fi

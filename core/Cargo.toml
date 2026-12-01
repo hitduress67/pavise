@@ -7,6 +7,16 @@ edition = "2021"
 name = "pavise"
 crate-type = ["cdylib"]
 
+[features]
+# Exactly one flavour is enabled by build.sh (--no-default-features
+# --features <flavour>). The engine behaves identically in both today: it
+# never phones home, installs APKs or reads location. The features exist so
+# a future Play-only restriction has one place to land, and so CI compiles
+# and tests both.
+default = ["github"]
+github = []
+play = []
+
 [dependencies]
 serde_json = "1"
 

@@ -31,8 +31,8 @@ app collects, what it stores, and what leaves the device.
 | Camera | Recording video. |
 | Microphone | Recording audio alongside the video. |
 | Notifications | The persistent recording notification and recording alerts. |
-| Battery optimisation exemption | Keeping the loop running in the background overnight. Requested once, with the reason, and can be declined. |
-| Internet | Only the Check for updates action, only when you tap it. It asks the GitHub releases API for the latest version. |
+| Battery optimisation exemption | Keeping the loop running in the background overnight. Requested once, with the reason, and can be declined. In the Play build the exemption is granted from the system battery settings list instead of a one-tap request. |
+| Internet | GitHub build only: the Check for updates action, only when you tap it. It asks the GitHub releases API for the latest version. The Play build does not request this permission and makes no network calls. |
 
 Pavise does not request storage permission. It writes to its own storage
 and to folders you pick yourself, and it shares clips through its own
@@ -40,10 +40,11 @@ content provider.
 
 ## Network, in full
 
-The only network call in the app is the update check in Settings. It
+The only network call in the GitHub build is the update check in Settings. It
 contacts `api.github.com` to compare the installed version with the
 latest release, and only after you tap Check for updates. There is no
-automatic check and no other network use.
+automatic check and no other network use. The Play build has no update
+check and no Internet permission, so it makes no network calls at all.
 
 ## Sharing a clip
 
