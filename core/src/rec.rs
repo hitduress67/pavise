@@ -382,28 +382,61 @@ struct AudioIn {
 }
 
 impl AudioIn {
+    /// Open the microphone, degrading settings rather than giving up.
+    ///
+    /// A phone that refuses the CAMCORDER preset or the deep buffer would otherwise record
+    /// silent video, which looks like a broken app rather than a fussy audio HAL. Each
+    /// attempt drops one nicety, and the reason is logged either way.
     unsafe fn open() -> Option<AudioIn> {
-        let mut builder: *mut AAudioStreamBuilder = std::ptr::null_mut();
-        if AAudio_createStreamBuilder(&mut builder) != 0 || builder.is_null() {
-            return None;
-        }
-        AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT as i32);
-        AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
-        AAudioStreamBuilder_setSampleRate(builder, AUDIO_SAMPLE_RATE);
-        AAudioStreamBuilder_setChannelCount(builder, AUDIO_CHANNELS);
-        AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY as i32);
-        // CAMCORDER disables AGC/denoise: a dashcam should capture what it hears.
-        AAudioStreamBuilder_setInputPreset(builder, AAUDIO_INPUT_PRESET_CAMCORDER as i32);
-        // A deep buffer costs latency we do not care about (timestamps come from the frame
-        // counter) and buys headroom: the capture loop drains audio once per encoded video
-        // frame, so without slack between those drains the mic would overrun and drop
-        // samples. ~93 ms at 44.1 kHz.
-        AAudioStreamBuilder_setBufferCapacityInFrames(builder, AUDIO_BUFFER_FRAMES);
-
+        // (input preset, deep buffer?) — most capable first.
+        let attempts: [(i32, bool); 3] = [
+            (AAUDIO_INPUT_PRESET_CAMCORDER as i32, true),
+            (AAUDIO_INPUT_PRESET_CAMCORDER as i32, false),
+            (AAUDIO_INPUT_PRESET_VOICE_RECOGNITION as i32, false),
+        ];
         let mut stream: *mut AAudioStream = std::ptr::null_mut();
-        let r = AAudioStreamBuilder_openStream(builder, &mut stream);
-        AAudioStreamBuilder_delete(builder);
-        if r != 0 || stream.is_null() {
+        for (i, (preset, deep)) in attempts.iter().enumerate() {
+            let mut builder: *mut AAudioStreamBuilder = std::ptr::null_mut();
+            if AAudio_createStreamBuilder(&mut builder) != 0 || builder.is_null() {
+                return None;
+            }
+            AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT as i32);
+            AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+            AAudioStreamBuilder_setSampleRate(builder, AUDIO_SAMPLE_RATE);
+            AAudioStreamBuilder_setChannelCount(builder, AUDIO_CHANNELS);
+            AAudioStreamBuilder_setPerformanceMode(
+                builder,
+                AAUDIO_PERFORMANCE_MODE_LOW_LATENCY as i32,
+            );
+            AAudioStreamBuilder_setInputPreset(builder, *preset);
+            if *deep {
+                // A deep buffer costs latency we do not care about (timestamps come from the
+                // frame counter) and buys headroom: audio is drained once per encoded video
+                // frame, so without slack between those drains the mic would overrun.
+                AAudioStreamBuilder_setBufferCapacityInFrames(builder, AUDIO_BUFFER_FRAMES);
+            }
+
+            let r = AAudioStreamBuilder_openStream(builder, &mut stream);
+            AAudioStreamBuilder_delete(builder);
+            if r == 0 && !stream.is_null() {
+                if i > 0 {
+                    log::warn(&format!(
+                        "microphone opened with fallback settings (attempt {}, deep buffer {})",
+                        i + 1,
+                        deep
+                    ));
+                }
+                break;
+            }
+            log::warn(&format!(
+                "microphone open attempt {} failed: AAudio error {}",
+                i + 1,
+                r
+            ));
+            stream = std::ptr::null_mut();
+        }
+        if stream.is_null() {
+            log::warn("microphone unavailable — recording video only");
             return None;
         }
 
