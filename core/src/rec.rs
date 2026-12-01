@@ -206,7 +206,9 @@ pub struct Stats {
     /// Encoded frames written. Zero after a few seconds means the camera is not
     /// delivering to the encoder and the pipeline should be rebuilt at a lower size.
     pub frames: AtomicU64,
-    /// `.part` files stashed into `Recovered/` on this start, instead of deleted.
+    /// `.part` files stashed into `Recovered/` on this start, instead of deleted,
+    /// plus segments the Stage 2 repair sweep rebuilt from `Recovered/`
+    /// (those appear as `PAVISE_<stamp>_recovered.mp4` in the main folder).
     pub recovered_parts: AtomicU64,
 }
 
@@ -291,6 +293,42 @@ struct Seg {
     gen: u64,
 }
 
+/// Read a codec-config buffer (`csd-0` / `csd-1`) from an `AMediaFormat`.
+/// Empty when the format has none — repair of that track fails later
+/// (kept), never `Seg::open`.
+unsafe fn fmt_csd(fmt: *mut AMediaFormat, key: &str) -> Vec<u8> {
+    if fmt.is_null() {
+        return Vec::new();
+    }
+    let ckey = match CString::new(key) {
+        Ok(k) => k,
+        Err(_) => return Vec::new(),
+    };
+    let mut data: *mut c_void = std::ptr::null_mut();
+    let mut size: usize = 0;
+    if !AMediaFormat_getBuffer(fmt, ckey.as_ptr(), &mut data, &mut size) || data.is_null() {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts(data as *const u8, size).to_vec()
+}
+
+/// Read an integer field from an `AMediaFormat`. 0 when absent.
+unsafe fn fmt_int(fmt: *mut AMediaFormat, key: &str) -> u32 {
+    if fmt.is_null() {
+        return 0;
+    }
+    let ckey = match CString::new(key) {
+        Ok(k) => k,
+        Err(_) => return 0,
+    };
+    let mut out: i32 = 0;
+    if AMediaFormat_getInt32(fmt, ckey.as_ptr(), &mut out) {
+        out.max(0) as u32
+    } else {
+        0
+    }
+}
+
 impl Seg {
     unsafe fn open(
         vfmt: *mut AMediaFormat,
@@ -310,9 +348,10 @@ impl Seg {
         // dies, the index is what lets a future repair rebuild the moov
         // atom — without it the mdat in a .part file is an unordered bag
         // of bytes. Best-effort: a segment without an index still records.
-        let idx = File::create(path.with_extension("idx"))
-            .ok()
-            .map(BufWriter::new);
+        // Stage 2: the 64-byte header + codec config (see below) are
+        // written into this file once the muxer has started, before the
+        // first record, so the sidecar stays repairable.
+        let mut idx_file = File::create(path.with_extension("idx")).ok();
         let muxer = AMediaMuxer_new(file.as_raw_fd(), OutputFormat::AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
         if muxer.is_null() {
             let _ = fs::remove_file(&path);
@@ -339,6 +378,35 @@ impl Seg {
             let _ = fs::remove_file(path.with_extension("idx"));
             return None;
         }
+        // Stage 2 (repair): write the .idx header + codec config before
+        // the first sample record. Empty/missing csd is allowed — repair
+        // of that track fails later (kept) — and a header write failure
+        // drops the sidecar rather than leaving a partial header behind.
+        // Seg::open never fails because of the header.
+        let mut header_ok = true;
+        if let Some(f) = idx_file.as_mut() {
+            let header = crate::repair::IdxHeader::new(
+                v as u32,
+                atrack as u32,
+                fmt_int(vfmt, "width"),
+                fmt_int(vfmt, "height"),
+                fmt_int(afmt, "sample-rate"),
+                fmt_int(afmt, "channel-count"),
+            );
+            let csd0 = fmt_csd(vfmt, "csd-0");
+            let csd1 = fmt_csd(vfmt, "csd-1");
+            let audio_csd = fmt_csd(afmt, "csd-0");
+            if crate::repair::write_idx_header(f, &header, &csd0, &csd1, &audio_csd).is_err() {
+                header_ok = false;
+            }
+        }
+        let idx = if header_ok {
+            idx_file.map(BufWriter::new)
+        } else {
+            drop(idx_file);
+            let _ = fs::remove_file(path.with_extension("idx"));
+            None
+        };
         Some(Seg {
             muxer,
             vtrack: v as usize,
@@ -1588,6 +1656,18 @@ unsafe fn run_camera(
                     p.file_name().and_then(|n| n.to_str()).unwrap_or("?")
                 ));
             }
+        }
+
+        // Stage 2 (repair): rebuild any .part stashed in Recovered/ by a
+        // previous killed run. Never deletes a file it could not save;
+        // see core/src/repair.rs. Repaired clips land in the main folder
+        // as PAVISE_<stamp>_recovered.mp4.
+        let repair_report = crate::repair::repair_recovered(dir);
+        stats
+            .recovered_parts
+            .fetch_add(repair_report.repaired as u64, Ordering::Relaxed);
+        for line in repair_report.log_lines() {
+            log::info(line);
         }
 
         let recording_started = std::time::Instant::now();

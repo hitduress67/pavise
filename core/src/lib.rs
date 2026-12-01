@@ -11,6 +11,12 @@ mod util;
 /// calls), so it is unit-tested on the host like `util`.
 mod audio;
 
+/// Moov rebuilder for stashed `.part` segments (Stage 2). `std`-only like
+/// `util`, so it is deliberately NOT android-gated: its unit tests run on
+/// the host under `cargo test`, and gating it would silently drop them
+/// from CI (`build.yml` runs host tests).
+mod repair;
+
 #[cfg(target_os = "android")]
 mod log;
 
