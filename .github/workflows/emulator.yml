@@ -24,9 +24,16 @@ concurrency:
 
 jobs:
   smoke:
-    name: Record on an Android emulator
+    # API 30 is the baseline the engine was written against; API 36 is what a current
+    # Samsung runs, and it is where the foreground-service camera/microphone rules bite.
+    # Testing only on API 30 is how a phone-only failure stays invisible.
+    name: Record on Android ${{ matrix.api-level }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [30, 36]
     steps:
       - uses: actions/checkout@v4
 
@@ -70,7 +77,7 @@ jobs:
       - name: Run the app on an emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 30
+          api-level: ${{ matrix.api-level }}
           target: google_apis
           arch: x86_64
           force-avd-creation: false
@@ -88,7 +95,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: emulator-evidence
+          name: emulator-evidence-${{ matrix.api-level }}
           path: |
             screenshot-*.png
             logcat-*.txt

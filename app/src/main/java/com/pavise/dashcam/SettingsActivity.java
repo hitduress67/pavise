@@ -350,6 +350,10 @@ public class SettingsActivity extends Activity {
         }
 
         File log = new File(dir, "pavise.log");
+        String startErrors = StartFailure.text(this);
+        if (!startErrors.isEmpty()) {
+            sb.append("--- why the last start failed ---\n").append(startErrors).append('\n');
+        }
         sb.append("--- pavise.log ---\n").append(tail(log, 8000));
 
         ScrollView scroll = new ScrollView(this);

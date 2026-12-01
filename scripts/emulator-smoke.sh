@@ -95,7 +95,10 @@ tap_label() {    # $1 = label, $2 = logcat pattern that proves it worked
 }
 
 say "scroll the main screen so the primary button is on screen"
-adb shell input swipe "$((320 / 2))" $((640 * 3 / 4)) "$((320 / 2))" $((640 / 4)) 300 || true
+DIM=$(adb shell wm size | tr -d '\r' | awk -F'[: x]+' 'END{print $(NF-1)"x"$NF}')
+SW=${DIM%x*}
+SH=${DIM#*x}
+adb shell input swipe "$((SW / 2))" $((SH * 3 / 4)) "$((SW / 2))" $((SH / 4)) 300 || true
 sleep 2
 
 say "press Start recording"
@@ -118,6 +121,13 @@ state "after stop"
 adb exec-out screencap -p > screenshot-3-stopped.png
 dump_logcat stopped
 adb shell ls -l "$DIR" 2>/dev/null || adb shell su 0 ls -l "$DIR" 2>/dev/null || true
+
+say "why did the last start fail (if it did)"
+# Every foreground-service refusal is written to a file inside the app's data dir now, so
+# the reason travels with the job on any API level.
+adb root >/dev/null 2>&1 && sleep 2
+adb shell "cat /data/data/$PKG/files/start-errors.log 2>/dev/null" | tr -d '\r' || true
+echo "  (empty above means no start failure was recorded)"
 
 say "pull a clip and look at what is actually in it"
 # The recordings live in app-private storage, which the shell user cannot read on API 30+.

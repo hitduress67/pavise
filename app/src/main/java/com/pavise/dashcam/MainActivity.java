@@ -22,6 +22,7 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -50,6 +51,8 @@ public class MainActivity extends Activity {
     private long startRequestedAt;
     private long lastPreviewAttempt;
     private String previewError = "";
+    /** Last-resort recording inside this Activity, when no foreground service will start. */
+    private boolean inProcess;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -356,43 +359,153 @@ public class MainActivity extends Activity {
 
     private void toggle() {
         if (locked) return;
-        if (!DashcamService.isRunning && !hasCamera()) {
-            requestPerms();
+        if (!isRecording() && !hasCamera()) {
+            Setup.request(this, prefs.getBoolean("audio", true));
             Toast.makeText(this, "Camera permission is required", Toast.LENGTH_SHORT).show();
             return;
         }
-        Intent svc = new Intent(this, DashcamService.class);
-        if (DashcamService.isRunning) {
-            svc.setAction(DashcamService.ACTION_STOP);
-            startRequested = false;
-            startForegroundService(svc);
-        } else {
-            svc.setAction(DashcamService.ACTION_START);
-            svc.putExtra("retention", prefs.getInt("retention", 15));
-            svc.putExtra("mode", prefs.getString("mode", "back"));
-            svc.putExtra("lens", prefs.getString("lens", "normal"));
-            svc.putExtra("audio", prefs.getBoolean("audio", true));
-            svc.putExtra("segment", prefs.getInt("segment", 60));
-            svc.putExtra("max_age_days", prefs.getInt("max_age_days", 0));
-            primaryBtn.setText("Starting…");
-            startRequested = true;
-            startRequestedAt = System.currentTimeMillis();
-            // Release the cameras from the preview engine first, or the recorder
-            // opens them and gets "in use".
-            stopPreviewEngine();
-            ui.postDelayed(() -> {
+        if (isRecording()) {
+            if (inProcess) {
+                stopInProcess();
+            } else {
+                Intent svc = new Intent(this, DashcamService.class);
+                svc.setAction(DashcamService.ACTION_STOP);
+                startRequested = false;
                 try {
                     startForegroundService(svc);
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    StartFailure.record(this, "stopRecording service", t);
+                    try {
+                        startService(svc);
+                    } catch (Throwable ignored) {
+                    }
                 }
-            }, 350);
+            }
+            ui.postDelayed(this::render, 900);
+            return;
         }
+
+        final Intent svc = new Intent(this, DashcamService.class);
+        svc.setAction(DashcamService.ACTION_START);
+        svc.putExtra("retention", prefs.getInt("retention", 15));
+        svc.putExtra("mode", prefs.getString("mode", "back"));
+        svc.putExtra("lens", prefs.getString("lens", "normal"));
+        svc.putExtra("audio", prefs.getBoolean("audio", true));
+        svc.putExtra("segment", prefs.getInt("segment", 60));
+        svc.putExtra("max_age_days", prefs.getInt("max_age_days", 0));
+        primaryBtn.setText("Starting…");
+        startRequested = true;
+        startRequestedAt = System.currentTimeMillis();
+        // Release the cameras from the preview engine first, or the recorder opens them
+        // and gets "in use".
+        stopPreviewEngine();
+        ui.postDelayed(() -> beginRecording(svc), 350);
         ui.postDelayed(this::render, 900);
+    }
+
+    /**
+     * Start the recorder, and keep trying to start *something*.
+     *
+     * A Samsung on Android 16 can refuse the foreground service outright — and the old code
+     * caught that in `catch (Throwable ignored)`, so the app looked like a dead button with
+     * no error anywhere. Now each failure is recorded, and if no service will start we
+     * record inside the app process instead: that stops when the app is killed, but a
+     * working recorder beats a silent failure.
+     */
+    private void beginRecording(Intent svc) {
+        try {
+            startForegroundService(svc);
+            return;
+        } catch (Throwable t) {
+            StartFailure.record(this, "startForegroundService", t);
+        }
+        try {
+            // While the app is visible a plain start is allowed on every version.
+            startService(svc);
+            return;
+        } catch (Throwable t) {
+            StartFailure.record(this, "startService", t);
+        }
+        startInProcess();
+    }
+
+    private JSONObject recordingConfig() throws Exception {
+        String profile = prefs.getString("profile", "balanced");
+        int w = 1920, h = 1080, fps = 30, br = 16_000_000;
+        if ("efficient".equals(profile)) {
+            w = 1280;
+            h = 720;
+            fps = 24;
+            br = 6_000_000;
+        } else if ("maximum".equals(profile)) {
+            br = 24_000_000;
+        }
+        JSONObject cfg = new JSONObject();
+        cfg.put("retention_minutes", prefs.getInt("retention", 15));
+        cfg.put("segment_seconds", prefs.getInt("segment", 60));
+        cfg.put("mode", prefs.getString("mode", "back"));
+        cfg.put("lens", prefs.getString("lens", "normal"));
+        cfg.put("width", w);
+        cfg.put("height", h);
+        cfg.put("bitrate", br);
+        cfg.put("fps", fps);
+        cfg.put("audio", prefs.getBoolean("audio", true));
+        cfg.put("max_age_days", prefs.getInt("max_age_days", 0));
+        return cfg;
+    }
+
+    private void startInProcess() {
+        if (inProcess) return;
+        final File dir = Storage.writeDir(this);
+        new Thread(() -> {
+            boolean ok = false;
+            String why = "";
+            try {
+                ok = NativeBridge.nativeStart(recordingConfig().toString(), dir.getAbsolutePath());
+                if (!ok) {
+                    why = NativeBridge.nativeStatus();
+                }
+            } catch (Throwable t) {
+                why = String.valueOf(t);
+            }
+            final boolean started = ok;
+            final String reason = why;
+            ui.post(() -> {
+                inProcess = started;
+                if (started) {
+                    StartFailure.note(this,
+                            "recording in-app — the background service could not start");
+                    Toast.makeText(this,
+                            "Recording inside the app: it stops if you leave Pavise",
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    StartFailure.note(this, "in-app recording refused: " + reason);
+                    Toast.makeText(this, "Could not start the camera", Toast.LENGTH_LONG).show();
+                }
+                render();
+            });
+        }, "pavise-inapp-start").start();
+    }
+
+    private void stopInProcess() {
+        inProcess = false;
+        new Thread(() -> {
+            try {
+                NativeBridge.nativeStop();
+            } catch (Throwable ignored) {
+            }
+        }, "pavise-inapp-stop").start();
+        render();
+    }
+
+    /** True when anything is recording — the service, or the in-app fallback. */
+    private boolean isRecording() {
+        return DashcamService.isRunning || inProcess;
     }
 
     /** Keep the segment being written plus the ones just before it. */
     private void lockNow() {
-        if (!DashcamService.isRunning) {
+        if (!isRecording()) {
             Toast.makeText(this, "Start recording first — then you can protect a video",
                     Toast.LENGTH_SHORT).show();
             return;
@@ -424,7 +537,7 @@ public class MainActivity extends Activity {
     }
 
     private void render() {
-        boolean rec = DashcamService.isRunning;
+        boolean rec = isRecording();
         lastRunning = rec;
         applyPreviewVisibility();
 
@@ -460,7 +573,7 @@ public class MainActivity extends Activity {
                 ui.postDelayed(this, 1000);
                 return;
             }
-            boolean rec = DashcamService.isRunning;
+            boolean rec = isRecording();
             if (rec) {
                 startRequested = false;
             } else if (startRequested
@@ -503,6 +616,11 @@ public class MainActivity extends Activity {
                     errorText.setVisibility(View.VISIBLE);
                 } else if (!rec && !previewError.isEmpty()) {
                     errorText.setText("⚠ " + previewError);
+                    errorText.setVisibility(View.VISIBLE);
+                } else if (!rec && !StartFailure.last.isEmpty()) {
+                    // A start that failed used to be invisible: the service refused, the
+                    // exception was swallowed, and the button simply did nothing.
+                    errorText.setText("⚠ Recording could not start — " + StartFailure.last);
                     errorText.setVisibility(View.VISIBLE);
                 } else {
                     errorText.setVisibility(View.GONE);
@@ -559,6 +677,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         ui.removeCallbacks(tick);
+        if (inProcess) {
+            try {
+                NativeBridge.nativeStop();
+            } catch (Throwable ignored) {
+            }
+            inProcess = false;
+        }
         attachPreview(0, null);
         attachPreview(1, null);
         super.onDestroy();

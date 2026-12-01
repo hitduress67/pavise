@@ -68,6 +68,22 @@ public class DashcamService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        try {
+            return handleStart(intent);
+        } catch (Throwable t) {
+            // Anything thrown out of here kills the service, and the user sees a button that
+            // does nothing. Record it where Diagnostics can show it.
+            Log.e(TAG, "service start failed", t);
+            StartFailure.record(this, "service onStartCommand", t);
+            try {
+                stopRecording();
+            } catch (Throwable ignored) {
+            }
+            return START_NOT_STICKY;
+        }
+    }
+
+    private int handleStart(Intent intent) {
         String action = intent != null && intent.getAction() != null
                 ? intent.getAction() : ACTION_START;
 
@@ -184,16 +200,42 @@ public class DashcamService extends Service {
                         android.R.drawable.ic_media_pause, "Stop", stopPi).build());
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+            // Try the microphone type first (Android 14 silences a service that does not
+            // declare it), then camera only, then no type at all. A device that refuses one
+            // of these can still record, and which one it refuses is worth knowing.
+            int[][] attempts;
             if (withMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                attempts = new int[][]{
+                        {ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                                | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE},
+                        {ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA},
+                };
+            } else {
+                attempts = new int[][]{{ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA}};
+            }
+            Throwable lastThrow = null;
+            for (int[] type : attempts) {
+                try {
+                    startForeground(NOTIF_ID, nb.build(), type[0]);
+                    useMic = (type[0] & ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0;
+                    if (!useMic && withMic) {
+                        audioNote = "Sound off — this device refused the microphone service type";
+                    }
+                    return;
+                } catch (Throwable t) {
+                    lastThrow = t;
+                    Log.w(TAG, "startForeground type " + type[0] + " refused: " + t);
+                    StartFailure.record(this, "startForeground(type " + type[0] + ")", t);
+                }
             }
             try {
-                startForeground(NOTIF_ID, nb.build(), type);
+                // Last resort: let the platform pick from the manifest's declared types.
+                startForeground(NOTIF_ID, nb.build());
+                useMic = false;
+                return;
             } catch (Throwable t) {
-                // A device that refuses the microphone type must still record video.
-                Log.w(TAG, "foreground start with mic type failed: " + t);
-                startForeground(NOTIF_ID, nb.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
+                StartFailure.record(this, "startForeground(default)", t);
+                throw new IllegalStateException("foreground service refused", lastThrow);
             }
         } else {
             startForeground(NOTIF_ID, nb.build());
