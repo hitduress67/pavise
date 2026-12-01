@@ -905,6 +905,7 @@ impl Session {
             return None;
         }
         if !s.enc_tgt.is_null() && ACaptureRequest_addTarget(s.request, s.enc_tgt).0 != 0 {
+            log::warn("session: could not add the encoder target to the request");
             s.close();
             return None;
         }
@@ -912,10 +913,33 @@ impl Session {
             s.close();
             return None;
         }
-        if !s.pv_tgt.is_null() && ACaptureRequest_addTarget(s.request, s.pv_tgt).0 != 0 {
-            // Preview rejected: keep recording rather than failing the session.
-            ACameraOutputTarget_free(s.pv_tgt);
-            s.pv_tgt = std::ptr::null_mut();
+        if !s.pv_tgt.is_null() {
+            let st = ACaptureRequest_addTarget(s.request, s.pv_tgt).0;
+            if st != 0 {
+                // Preview rejected: keep recording rather than failing the session — but say
+                // so, because a silently dropped preview is a black rectangle for the user.
+                log::warn(&format!(
+                    "session: request rejected the preview target (status {}) — recording only",
+                    st
+                ));
+                ACameraOutputTarget_free(s.pv_tgt);
+                s.pv_tgt = std::ptr::null_mut();
+            } else {
+                let (dw, dh) = unsafe {
+                    (
+                        ANativeWindow_getWidth(pv),
+                        ANativeWindow_getHeight(pv),
+                    )
+                };
+                log::info(&format!(
+                    "session: preview target attached at {}x{}, encoder {}",
+                    dw,
+                    dh,
+                    if s.enc_tgt.is_null() { "no" } else { "yes" }
+                ));
+            }
+        } else if !pv.is_null() {
+            log::warn("session: preview window given but no output target was created");
         }
         Some(s)
     }
@@ -1064,6 +1088,11 @@ unsafe fn run_camera(
 
     // --- preview-only: no encoder, no files, just a live view ----------
     if cfg.preview_only {
+        // The Activity attaches its surface before starting the engine, so the dirty flag
+        // is already set. Consume it here or the brand-new session is torn down and
+        // rebuilt in the first loop iteration, which on a real HAL costs a frame or two
+        // and on some devices never recovers.
+        let _ = preview.take_dirty();
         let mut sess = match Session::build(
             dev,
             std::ptr::null_mut(),
