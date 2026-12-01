@@ -835,7 +835,8 @@ impl Recorder {
         stats.running.store(true, Ordering::Release);
 
         log::info(&format!(
-            "engine start: mode={} lens={} seg={}s retention={}min preview={} timestamp={} out={}",
+            "engine start: build={} mode={} lens={} seg={}s retention={}min preview={} timestamp={} out={}",
+            crate::build_stamp(),
             cfg.mode,
             cfg.lens,
             cfg.segment_seconds,
