@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Pavise Play .aab prototype (no Gradle): aapt2 --proto-format -> bundletool.
 #
-#   scripts/build_aab.sh               # arm64-v8a, signs with PLAY_KEYSTORE
-#   ABI=x86_64 scripts/build_aab.sh    # emulator ABI (do NOT upload: Play
-#                                      # needs the arm64-v8a bundle for phones)
-#   SIGN=0 scripts/build_aab.sh       # unsigned .aab (validate + manual sign)
+#   bash scripts/build_aab.sh               # arm64-v8a, signs with PLAY_KEYSTORE
+#   ABI=x86_64 bash scripts/build_aab.sh    # emulator ABI (do NOT upload: Play
+#                                           # needs the arm64-v8a bundle for phones)
+#   SIGN=0 bash scripts/build_aab.sh       # unsigned .aab (validate + manual sign)
+#
+# (The scripts are mode 100644 in git, so run them via bash — see build.sh
+# for why the exec bit is not relied on.)
 #
 # Required env for signing (never commit these):
 #   PLAY_KEYSTORE   path to the Play UPLOAD keystore (NOT release.keystore)
@@ -30,7 +33,10 @@ DIST="$ROOT/dist"
 
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/android-sdk}}"
 BT="${BUILD_TOOLS:-$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1)}"
-PLATFORM="${PLATFORM_JAR:-$(ls -d "$SDK"/platforms/android-* 2>/dev/null | sort -V | tail -1)/android.jar}"
+# Pin android-36 exactly, like build.sh: the runner image also ships
+# android-37 previews, and "newest platform" would silently pick a beta
+# platform jar the script then refuses (see the case check below).
+PLATFORM="${PLATFORM_JAR:-$SDK/platforms/android-36/android.jar}"
 
 ABI="${ABI:-arm64-v8a}"
 BUNDLETOOL="${BUNDLETOOL:-$ROOT/bundletool.jar}"
@@ -46,7 +52,9 @@ case "$PLATFORM" in
 esac
 
 echo "==> Play APK build (FLAVOUR=play, unsigned — the .aab is signed later)"
-FLAVOUR=play SIGN=0 "$ROOT/build.sh"
+# build.sh is mode 100644 in git (exec bit lost to snapshot-push), so invoke
+# it via bash — executing it directly fails with "Permission denied".
+FLAVOUR=play SIGN=0 bash "$ROOT/build.sh"
 
 VERSION="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' "$APP/AndroidManifest.xml")"
 MANIFEST="$OUT/play/AndroidManifest.xml"
@@ -86,6 +94,9 @@ ASSETS_ENTRY=""
 # API 23+). Do not hand-compress the .so entries.
 
 AAB="$DIST/Pavise-play-$VERSION.aab"
+# bundletool build-bundle refuses to overwrite an existing output file, so
+# a second run of this script would die here. Remove any stale bundle first.
+rm -f "$AAB"
 echo "==> bundletool build-bundle"
 java -jar "$BUNDLETOOL" build-bundle \
   --modules="$OUT/play/base.zip" \
@@ -115,5 +126,5 @@ python3 "$ROOT/scripts/check_play.py" --aab "$AAB" --manifest "$MANIFEST"
 
 echo "==> done: $AAB"
 ls -lh "$AAB"
-echo "    Next: validate locally (see aab-NOTES.md), then upload MANUALLY in"
+echo "    Next: validate locally (see scripts/aab-NOTES.md), then upload MANUALLY in"
 echo "    Play Console. Never wire this script to auto-publish."
