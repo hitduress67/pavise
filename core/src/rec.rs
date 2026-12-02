@@ -1183,11 +1183,18 @@ impl Recorder {
 
     pub fn stop(self) {
         self.stop.store(true, Ordering::Release);
-        for h in self.handles {
-            let _ = h.join();
+        for (i, h) in self.handles.into_iter().enumerate() {
+            if !crate::util::join_timeout(h, 10) {
+                log::warn(&format!(
+                    "engine stop: camera {} thread did not exit in 10s — continuing without it (camera may stay held until the process dies)",
+                    i
+                ));
+            }
         }
         if let Some(h) = self.capture {
-            let _ = h.join();
+            if !crate::util::join_timeout(h, 5) {
+                log::warn("engine stop: audio capture thread did not exit in 5s — continuing without it");
+            }
         }
     }
 }
@@ -1541,16 +1548,24 @@ impl Session {
                 req_st,
                 if preview_win == 0 { "none" } else { "attached" }
             ));
-            s.close();
+            // A session was created when sess_st == 0: wait for its
+            // onClosed before dropping the context (see close_and_wait).
+            // When createCaptureSession itself failed there is no session
+            // and no callback pending, so a plain close is enough.
+            if sess_st == 0 {
+                s.close_and_wait(500);
+            } else {
+                s.close();
+            }
             return None;
         }
         if !s.enc_tgt.is_null() && ACaptureRequest_addTarget(s.request, s.enc_tgt).0 != 0 {
             log::warn("session: could not add the encoder target to the request");
-            s.close();
+            s.close_and_wait(500);
             return None;
         }
         if s.enc_tgt.is_null() && s.pv_tgt.is_null() {
-            s.close();
+            s.close_and_wait(500);
             return None;
         }
         if !s.pv_tgt.is_null() {
@@ -1700,27 +1715,46 @@ impl Session {
         if !self.wait_closed(1000) {
             log::warn("capture session rebuild: previous session did not report closed within 1s — rebuilding anyway");
         }
-        match Session::build(dev, enc, preview_win, self.template, self.slot) {
-            Some(mut ns) => {
-                // Keep the old callback context alive (see `retired_ctxs`):
-                // the camera may still call onClosed/onReady on it after
-                // close() returns.
-                let mut retired = std::mem::take(&mut self.retired_ctxs);
-                let old_ctx = std::mem::replace(
-                    &mut self.ctx,
-                    Box::new(SessionCtx {
-                        ready: AtomicBool::new(false),
-                        closed: AtomicBool::new(false),
-                        proved: AtomicBool::new(false),
-                    }),
-                );
-                retired.push(old_ctx);
-                ns.retired_ctxs = retired;
-                *self = ns;
-                self.start_repeating() == 0
+        // Retry the build: on a loaded device the old session can still
+        // be closing when the first attempt runs, and createCaptureSession
+        // is rejected until it finishes — the back camera died exactly
+        // this way on the API 30 emulator (2026-12-02), where the
+        // EGL-fallback rebuild failed once and run_camera gave up the
+        // camera for the whole run. Between attempts, wait on the old
+        // session's close instead of hammering a device that is still
+        // tearing the previous session down.
+        for attempt in 0..3 {
+            match Session::build(dev, enc, preview_win, self.template, self.slot) {
+                Some(mut ns) => {
+                    // Keep the old callback context alive (see `retired_ctxs`):
+                    // the camera may still call onClosed/onReady on it after
+                    // close() returns.
+                    let mut retired = std::mem::take(&mut self.retired_ctxs);
+                    let old_ctx = std::mem::replace(
+                        &mut self.ctx,
+                        Box::new(SessionCtx {
+                            ready: AtomicBool::new(false),
+                            closed: AtomicBool::new(false),
+                            proved: AtomicBool::new(false),
+                        }),
+                    );
+                    retired.push(old_ctx);
+                    ns.retired_ctxs = retired;
+                    *self = ns;
+                    return self.start_repeating() == 0;
+                }
+                None => {
+                    if attempt < 2 {
+                        log::warn(&format!(
+                            "capture session rebuild: attempt {} rejected — waiting for the old session to finish closing",
+                            attempt + 1
+                        ));
+                        self.wait_closed(500);
+                    }
+                }
             }
-            None => false,
         }
+        false
     }
 
     unsafe fn close(&mut self) {
@@ -1752,6 +1786,20 @@ impl Session {
         if !self.pv_out.is_null() {
             ACaptureSessionOutput_free(self.pv_out);
             self.pv_out = std::ptr::null_mut();
+        }
+    }
+
+    /// Close the session and wait (bounded) for its onClosed callback
+    /// before the Session — and its callback context — is dropped.
+    /// Session close is asynchronous: dropping the context while onClosed
+    /// is still pending lets the camera service write into freed memory.
+    /// Only needed when a session was actually created; the container /
+    /// output failures before createCaptureSession have no callback pending.
+    unsafe fn close_and_wait(&mut self, ms: u64) {
+        let had_session = !self.session.is_null();
+        self.close();
+        if had_session {
+            let _ = self.wait_closed(ms);
         }
     }
 }
@@ -2513,6 +2561,14 @@ unsafe fn run_camera(
 
     // --- teardown (reverse of setup) -----------------------------------
     sess.close();
+    // Session close is asynchronous: closing the device while onClosed is
+    // still pending can wedge ACameraDevice_close (the callback needs this
+    // thread's looper, which nobody polls once we block in the close) and
+    // with it the supervisor's nativeStop, which joins this thread — the
+    // engine then never restarts after a kill (API 30 emulator, 2026-12-02:
+    // RESUME failed with no second engine start). A bounded wait is enough;
+    // onClosed normally arrives in milliseconds.
+    let _ = sess.wait_closed(1000);
     // Stage 2: detach the encoder surface from the GL compositor and stop
     // the render thread before the surface is released. Dropping the
     // compositor also releases its camera window.

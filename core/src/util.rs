@@ -2,7 +2,24 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Join a thread with a bound, returning true when it exited in time.
+/// `JoinHandle::join` waits forever, and a thread wedged in a driver call
+/// would wedge whoever joins it — `Recorder::stop` joins the camera
+/// threads from the supervisor's nativeStop, so an unbounded join there
+/// meant the engine could never restart (API 30 emulator, 2026-12-02:
+/// RESUME failed with no second engine start). On timeout the handle is
+/// left to a waiter thread and this returns false; the thread keeps
+/// running until whatever wedged it lets go.
+pub fn join_timeout(h: std::thread::JoinHandle<()>, secs: u64) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let _ = h.join();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(secs)).is_ok()
+}
 
 /// UTC `YYYYMMDD_HHMMSS` from a unix timestamp. No chrono dependency.
 pub fn stamp(t: u64) -> String {
@@ -541,4 +558,23 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn join_timeout_is_bounded() {
+        // A thread wedged in a driver call must not wedge the joiner.
+        let t0 = std::time::Instant::now();
+        let quick = std::thread::spawn(|| {});
+        assert!(join_timeout(quick, 10), "quick thread must join");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+
+        let t0 = std::time::Instant::now();
+        let stuck = std::thread::spawn(|| sleep(Duration::from_secs(60)));
+        assert!(!join_timeout(stuck, 1), "stuck thread must time out");
+        let took = t0.elapsed();
+        assert!(
+            took >= Duration::from_millis(900) && took < Duration::from_secs(10),
+            "bounded join must return after ~1s, took {:?}",
+            took
+        );
+    }
+
 }

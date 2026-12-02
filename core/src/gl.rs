@@ -96,6 +96,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+/// Serialises EGL setup across the camera threads. Both threads call
+/// `setup()` on the shared `EGL_DEFAULT_DISPLAY`, and concurrent
+/// initialisation on SwiftShader (API 30, 2026-12-02) made BOTH threads
+/// fail `eglMakeCurrent` with BAD_MATCH (0x3009) 6 ms apart. The lock is
+/// held only for setup; rendering runs unlocked on the render thread.
+static EGL_SETUP_LOCK: Mutex<()> = Mutex::new(());
+
 use jni::objects::{GlobalRef, JValue};
 use jni::{JavaVM, JNIEnv};
 use ndk_sys::{
@@ -616,7 +623,13 @@ impl Drop for GlState {
                 if self.context != EGL_NO_CONTEXT {
                     let _ = eglDestroyContext(self.display, self.context);
                 }
-                let _ = eglTerminate(self.display);
+                // Never eglTerminate here: the display is EGL_DEFAULT_DISPLAY,
+                // shared with the other camera thread. Terminating it while
+                // that thread is mid-setup poisons its eglMakeCurrent with
+                // BAD_MATCH (API 30, 2026-12-02 — both cameras failed 0x3009
+                // 6 ms apart after one thread's setup abort terminated the
+                // display). The display stays initialised for the process;
+                // eglInitialize is idempotent, so a later setup just reuses it.
             }
         }
         // `surface_texture` (GlobalRef) deletes its global ref on drop.
@@ -776,6 +789,10 @@ impl GlCompositor {
         width: i32,
         height: i32,
     ) -> Result<(GlState, *mut ANativeWindow), String> {
+        // Serialise EGL setup across the camera threads (see EGL_SETUP_LOCK).
+        // The guard lives for the whole of setup: every early return below
+        // drops it on the way out.
+        let _setup_guard = EGL_SETUP_LOCK.lock().ok();
         unsafe {
             let display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
             if display == EGL_NO_DISPLAY {
@@ -853,7 +870,6 @@ impl GlCompositor {
             }
             if configs.is_empty() {
                 let e = egl_error();
-                let _ = eglTerminate(display);
                 return Err(format!("eglChooseConfig found no recordable ES2 config: {e}"));
             }
             let config = configs[0];
@@ -866,16 +882,15 @@ impl GlCompositor {
             let context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctx_attribs.as_ptr());
             if context == EGL_NO_CONTEXT {
                 let e = egl_error();
-                let _ = eglTerminate(display);
                 return Err(format!("eglCreateContext failed: {e}"));
             }
-            // From here on, unwind is just "destroy context + terminate":
-            // every GL object dies with the context.
+            // From here on, unwind is just "destroy context": every GL
+            // object dies with the context. Never eglTerminate the shared
+            // display on failure — see GlState::drop.
             let abort = |display: EGLDisplay, context: EGLContext| {
                 if context != EGL_NO_CONTEXT {
                     let _ = eglDestroyContext(display, context);
                 }
-                let _ = eglTerminate(display);
             };
 
             // Make the context current on THIS thread so the SurfaceTexture

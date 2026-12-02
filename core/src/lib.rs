@@ -279,10 +279,17 @@ mod android_api {
             st.set_error("");
             crate::log::info(&format!("pavise engine start, flavour {}", crate::FLAVOUR));
 
-            let mut guard = ENGINE
+            // Take the old engine out and stop it WITHOUT holding the lock:
+            // stop() joins the camera threads, and a wedged stop used to hold
+            // the lock forever, so the supervisor's next start blocked on it
+            // and the engine never restarted (API 30 emulator, 2026-12-02:
+            // RESUME failed with no second engine start). The lock is only
+            // held to take and to store the Recorder.
+            let old = ENGINE
                 .lock()
-                .map_err(|_| "engine lock poisoned".to_string())?;
-            if let Some(old) = guard.take() {
+                .map(|mut g| g.take())
+                .unwrap_or(None);
+            if let Some(old) = old {
                 old.stop();
             }
             let rec = rec::Recorder::start(
@@ -292,6 +299,16 @@ mod android_api {
                 preview_ctl(0),
                 preview_ctl(1),
             )?;
+            let mut guard = ENGINE
+                .lock()
+                .map_err(|_| "engine lock poisoned".to_string())?;
+            if let Some(prev) = guard.take() {
+                // A concurrent start installed a newer engine while ours
+                // was being built; keep the newer one and stop ours.
+                drop(guard);
+                rec.stop();
+                return Err("engine replaced by a concurrent start".into());
+            }
             *guard = Some(rec);
             if let Ok(mut d) = ENGINE_DIR.lock() {
                 *d = Some(std::path::PathBuf::from(dir_s));
@@ -318,10 +335,12 @@ mod android_api {
         _cls: JClass,
     ) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            if let Ok(mut guard) = ENGINE.lock() {
-                if let Some(r) = guard.take() {
-                    r.stop();
-                }
+            // Take the engine out, then stop it WITHOUT holding the lock
+            // (see nativeStart): a stop that joins a wedged camera thread
+            // must never block a concurrent start behind the lock.
+            let old = ENGINE.lock().map(|mut g| g.take()).unwrap_or(None);
+            if let Some(r) = old {
+                r.stop();
             }
             stats()
                 .running

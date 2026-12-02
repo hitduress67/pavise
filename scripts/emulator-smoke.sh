@@ -144,6 +144,15 @@ LIBPAVISE_SO=""
 if command -v unzip >/dev/null 2>&1; then
   unzip -p "$APK" lib/x86_64/libpavise.so > /tmp/libpavise.so 2>/dev/null && LIBPAVISE_SO=/tmp/libpavise.so
 fi
+# A failed extraction must fail the run, not silently downgrade every
+# feature-gated check to WARN: the API 30 leg of PR #12 passed TIMESTAMP
+# while the overlay was unavailable, because the EGL gate never saw the
+# string and the stamp check became warn-only. If we cannot inspect the
+# .so, no gate can be trusted.
+if [ -z "${LIBPAVISE_SO:-}" ] || ! [ -s "$LIBPAVISE_SO" ] || ! command -v strings >/dev/null 2>&1; then
+  echo "FAIL: could not extract libpavise.so (or 'strings' is missing) — feature gates cannot be probed"
+  exit 1
+fi
 if so_has "EGL window surface attached"; then
   echo "  this build contains the EGL timestamp burn-in path — stamp checks are hard"
 else
@@ -672,17 +681,31 @@ dump_logcat after-killtest
 say "the recordings list must show frames and offer delete"
 adb shell am force-stop "$PKG" >/dev/null 2>&1
 adb shell am start -W -n "$PKG/.RecordingsActivity" >/dev/null 2>&1
-sleep 5
 adb exec-out screencap -p > screenshot-4-recordings.png
-adb root >/dev/null 2>&1 && sleep 2
-THUMBS=$(adb shell "ls /data/data/$PKG/files/thumbs 2>/dev/null | wc -l" | tr -d '\r')
+# Poll, don't snapshot once: thumbnails are generated lazily per clip by
+# MediaMetadataRetriever, and a cold-started activity on a slow leg can
+# take well past 5 s to render its first row — the API 36 leg failed
+# LISTING on a single 5 s check (2026-12-02) with segments present and
+# the list otherwise healthy. Wait up to 30 s for a thumbnail AND both
+# row buttons before calling it broken.
+THUMBS=0
+HAVE_DELETE=0
+HAVE_PLAY=0
+for _ in $(seq 1 6); do
+  sleep 5
+  adb root >/dev/null 2>&1 || true
+  THUMBS=$(adb shell "ls /data/data/$PKG/files/thumbs 2>/dev/null | wc -l" | tr -d '\r')
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
+  adb pull /sdcard/ui.xml /tmp/ui-rec.xml >/dev/null 2>&1
+  if grep -q 'text="Delete"' /tmp/ui-rec.xml 2>/dev/null; then HAVE_DELETE=1; fi
+  if grep -q 'text="Play"' /tmp/ui-rec.xml 2>/dev/null; then HAVE_PLAY=1; fi
+  if [ "${THUMBS:-0}" -ge 1 ] && [ "$HAVE_DELETE" = "1" ] && [ "$HAVE_PLAY" = "1" ]; then break; fi
+done
 echo "clip thumbnails:     ${THUMBS:-0} cached"
 if [ "${THUMBS:-0}" -lt 1 ]; then
   echo "FAIL: no clip thumbnails were generated for the recordings list"
   LISTING_FAIL=1
 fi
-adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
-adb pull /sdcard/ui.xml /tmp/ui-rec.xml >/dev/null 2>&1
 for WANT in Delete Play; do
   if grep -q "text=\"$WANT\"" /tmp/ui-rec.xml 2>/dev/null; then
     echo "PASS: the recordings row offers '$WANT'"
