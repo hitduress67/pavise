@@ -16,7 +16,7 @@
     <shortcut
         android:shortcutId="start"
         android:enabled="true"
-        android:icon="@mipmap/ic_launcher_arctic_dark"
+        android:icon="@mipmap/ic_launcher_oled"
         android:shortcutShortLabel="@string/shortcut_start"
         android:shortcutLongLabel="@string/shortcut_start_long">
         <intent
@@ -30,7 +30,7 @@
     <shortcut
         android:shortcutId="start_front"
         android:enabled="true"
-        android:icon="@mipmap/ic_launcher_arctic_dark"
+        android:icon="@mipmap/ic_launcher_oled"
         android:shortcutShortLabel="@string/shortcut_front"
         android:shortcutLongLabel="@string/shortcut_front_long">
         <intent
@@ -45,7 +45,7 @@
     <shortcut
         android:shortcutId="start_both"
         android:enabled="true"
-        android:icon="@mipmap/ic_launcher_arctic_dark"
+        android:icon="@mipmap/ic_launcher_oled"
         android:shortcutShortLabel="@string/shortcut_both"
         android:shortcutLongLabel="@string/shortcut_both_long">
         <intent
