@@ -1,4 +1,5 @@
 //! Platform-independent helpers (unit-tested on the host).
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -165,6 +166,25 @@ pub fn sweep_parts(dir: &Path, older_than_secs: u64) -> Vec<PathBuf> {
 /// `sweep_parts` is kept untouched: the host test
 /// `sweep_parts_only_removes_old_staged_files` depends on it.
 pub fn stash_parts(dir: &Path, older_than_secs: u64) -> Vec<PathBuf> {
+    stash_parts_except(dir, older_than_secs, &HashSet::new())
+}
+
+/// Like [`stash_parts`], but never touches a path in `live` — the segments
+/// this process is currently writing (see `rec::Seg`'s live registry).
+/// A live segment is recognised by the registry, not by age, so callers
+/// that guarantee registration before the file exists can pass
+/// `older_than_secs = 0` and still never stash a live segment.
+///
+/// This matters: the old 6 h age gate was the only thing separating an
+/// orphaned `.part` from a live one, so a kill the user relaunched within
+/// 6 h was never stashed and the repair sweep (which only looks in
+/// `Recovered/`) found nothing — `recovered_parts 0` on the next start,
+/// every time (Galaxy S23 FE force-stop test, 2026-12-01).
+pub fn stash_parts_except(
+    dir: &Path,
+    older_than_secs: u64,
+    live: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
     let cutoff = SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(older_than_secs))
         .unwrap_or(UNIX_EPOCH);
@@ -179,6 +199,9 @@ pub fn stash_parts(dir: &Path, older_than_secs: u64) -> Vec<PathBuf> {
                 .map(|n| n.starts_with("PAVISE_") && n.ends_with(".mp4.part"))
                 .unwrap_or(false);
             if !is_part {
+                continue;
+            }
+            if live.contains(&p) {
                 continue;
             }
             let t = fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
@@ -427,6 +450,45 @@ mod tests {
         assert!(!old.exists());
         assert!(fresh.exists(), "a live segment being written must survive");
         assert!(finished.exists(), "finalised segments are not .part files");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stash_parts_except_stashes_orphan_at_age_zero_and_skips_live() {
+        let dir = std::env::temp_dir().join(format!("pavise_stash_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Orphan from a killed run, brand new on disk: with age 0 it must
+        // still be stashed — the old 6 h gate is what lost force-stop
+        // footage on the next start.
+        let orphan = dir.join("PAVISE_20260101_000000_back.mp4.part");
+        File::create(&orphan).unwrap();
+        let orphan_idx = dir.join("PAVISE_20260101_000000_back.mp4.idx");
+        File::create(&orphan_idx).unwrap();
+        // Live segment being written by this process: must survive even
+        // at age 0, because the registry — not the clock — protects it.
+        let live = dir.join("PAVISE_20260101_000001_back.mp4.part");
+        File::create(&live).unwrap();
+        let mut live_set = HashSet::new();
+        live_set.insert(live.clone());
+
+        let stashed = stash_parts_except(&dir, 0, &live_set);
+        assert_eq!(stashed.len(), 1, "got {:?}", stashed);
+        assert!(!orphan.exists(), "orphan .part must move to Recovered/");
+        assert!(
+            dir.join("Recovered")
+                .join("PAVISE_20260101_000000_back.mp4.part")
+                .exists()
+        );
+        assert!(
+            dir.join("Recovered")
+                .join("PAVISE_20260101_000000_back.mp4.idx")
+                .exists(),
+            "the .idx sidecar must move with its segment"
+        );
+        assert!(live.exists(), "a live segment must never be stashed");
 
         let _ = fs::remove_dir_all(&dir);
     }
