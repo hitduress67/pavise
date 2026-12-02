@@ -34,8 +34,9 @@
 #     recovered MP4 must appear and be playable.
 set -uo pipefail
 
-PKG=com.pavise.dashcam
-APK=$(ls dist/Pavise-*-x86_64.apk | head -1)
+PKG="${PKG:-com.pavise.dashcam}"
+FLAVOUR="${FLAVOUR:-github}"
+APK=$(ls dist/Pavise-*-$FLAVOUR-x86_64.apk | head -1)
 DIR="/sdcard/Android/data/$PKG/files/Dashcam"
 
 say() { printf '\n== %s\n' "$*"; }
@@ -119,7 +120,8 @@ so_has() {   # $1 = string
   if [ -n "${LIBPAVISE_SO:-}" ] && [ -f "$LIBPAVISE_SO" ]; then
     strings "$LIBPAVISE_SO" 2>/dev/null | grep -qF "$1"
   else
-    return 1
+    # No extracted .so (unzip missing/failed): fall back to the APK itself.
+    unzip -p "$APK" lib/x86_64/libpavise.so 2>/dev/null | strings 2>/dev/null | grep -qF "$1"
   fi
 }
 
@@ -182,11 +184,28 @@ fi
 
 say "launch"
 adb logcat -c
-adb shell am start -W -n "$PKG/.MainActivity"
+# Fully-qualified activity: the Play package is com.pavise.dashcam.play but
+# the class stays com.pavise.dashcam.MainActivity (aapt2
+# --rename-manifest-package rewrites the manifest that way), so $PKG/.MainActivity
+# would resolve to a class that does not exist.
+adb shell am start -W -n "$PKG/com.pavise.dashcam.MainActivity"
 sleep 8
 adb exec-out screencap -p > screenshot-1-launch.png
 state "after launch"
 dump_logcat launch
+
+# Install-only mode (Play flavour): prove the Play APK installs, launches and
+# stays alive. No recording assertions — the GitHub leg already covers the
+# engine, and a second full record run doubles the emulator time. Assumes the
+# GitHub leg left the device idle when it finished.
+if [ "${1:-}" = "--install-only" ]; then
+  if [ -n "$(adb shell pidof "$PKG" 2>/dev/null)" ]; then
+    echo "PASS: $PKG installed and running (flavour $FLAVOUR)"
+    exit 0
+  fi
+  echo "FAIL: $PKG is not running after launch"
+  exit 1
+fi
 
 say "is the live preview showing a picture, or a flat rectangle?"
 # The app reads its own preview view back as a bitmap and logs the result. Counting frames
@@ -296,7 +315,7 @@ if ! tap_label "Start recording" "engine start.*preview=false"; then
   echo "      itself renders correctly in screenshot-1-launch.png."
   adb shell am force-stop "$PKG" >/dev/null 2>&1
   adb logcat -c
-  adb shell am start -W -n "$PKG/.MainActivity" --ez autostart true >/dev/null 2>&1
+  adb shell am start -W -n "$PKG/com.pavise.dashcam.MainActivity" --ez autostart true >/dev/null 2>&1
   for _ in $(seq 1 12); do
     sleep 2
     if adb logcat -d -s Pavise:V 2>/dev/null | grep -q "engine start.*preview=false"; then break; fi
@@ -574,7 +593,7 @@ say "kill test: a segment killed mid-write must survive"
 # failure.
 adb shell am force-stop "$PKG" >/dev/null 2>&1
 adb logcat -c
-adb shell am start -W -n "$PKG/.MainActivity" --ez autostart true >/dev/null 2>&1
+adb shell am start -W -n "$PKG/com.pavise.dashcam.MainActivity" --ez autostart true >/dev/null 2>&1
 KILL_STARTED=0
 for _ in $(seq 1 12); do
   sleep 2
@@ -595,7 +614,7 @@ else
     adb shell am force-stop "$PKG" >/dev/null 2>&1
     sleep 3
     adb logcat -c
-    adb shell am start -W -n "$PKG/.MainActivity" --ez autostart true >/dev/null 2>&1
+    adb shell am start -W -n "$PKG/com.pavise.dashcam.MainActivity" --ez autostart true >/dev/null 2>&1
     # Poll, don't sleep once: the repair sweep runs at camera-thread start,
     # AFTER probing (up to ~32 s on a slow emulator), the EGL attach and the
     # audio priming — a single 15 s sleep expires before the sweep has run
@@ -668,7 +687,7 @@ for WANT in Delete Play; do
   fi
 done
 adb shell am force-stop "$PKG" >/dev/null 2>&1
-adb shell am start -W -n "$PKG/.MainActivity" >/dev/null 2>&1
+adb shell am start -W -n "$PKG/com.pavise.dashcam.MainActivity" >/dev/null 2>&1
 sleep 6
 dump_logcat relaunch
 
@@ -700,35 +719,44 @@ for try in 1 2; do
   adb shell am force-stop "$PKG" >/dev/null 2>&1
   sleep 4
   adb logcat -c
-  adb shell am start -W -n "$PKG/.MainActivity" --ez software_preview true >/dev/null
+  adb shell am start -W -n "$PKG/com.pavise.dashcam.MainActivity" --ez software_preview true >/dev/null
   for _ in $(seq 1 12); do
     sleep 2
     SOFT_PIXELS=$(adb logcat -d -s Pavise 2>/dev/null | grep -o "preview pixels: .*" | tail -1)
     if printf '%s' "$SOFT_PIXELS" | grep -q "camera image present"; then break 2; fi
   done
   echo "  attempt $try reported nothing; the native side said:"
-  adb logcat -d -s Pavise 2>/dev/null | grep -oE "(engine start: mode=.*|preview.*failed.*|camera.*in use.*|device error.*)" | tail -3
+  adb logcat -d -s Pavise 2>/dev/null | grep -oE "(engine start:.*mode=.*|preview.*failed.*|camera.*in use.*|device error.*)" | tail -3
 done
 echo "on-screen preview:   ${SOFT_PIXELS:-none reported}"
-adb logcat -d 2>/dev/null | grep -o "preview: on-screen path.*" | tail -1
+# PaviseLog writes to ui.log in the app's private files, not to logcat, so the
+# logcat grep above can never show this line — pull the file instead.
+adb root >/dev/null 2>&1 || true
+adb shell "cp /data/data/$PKG/files/ui.log /data/local/tmp/ui.log 2>/dev/null; chmod 644 /data/local/tmp/ui.log 2>/dev/null" >/dev/null 2>&1 || true
+adb pull /data/local/tmp/ui.log ui.log >/dev/null 2>&1 || true
+grep -o "preview: on-screen path.*" ui.log 2>/dev/null | tail -1 || true
 SPVAR=$(printf '%s' "$SOFT_PIXELS" | sed -n 's/.*variance=\([0-9.]*\).*/\1/p')
 if [ -z "${SPVAR:-}" ]; then
   echo "FAIL: the on-screen preview path reported nothing"
-  FAIL=1
+  SOFT_PREVIEW_FAIL=1
 elif awk "BEGIN{exit !($SPVAR > 25)}"; then
   echo "PASS: the on-screen preview path shows a picture (variance $SPVAR)"
 else
   echo "FAIL: the on-screen preview path is flat too (variance $SPVAR)"
-  FAIL=1
+  SOFT_PREVIEW_FAIL=1
 fi
+# Evidence for the next failure: the probe clears logcat per attempt and never
+# dumped it, so a failing probe left nothing behind. Keep this run's logcat.
+dump_logcat softpreview
 
 # The recordings-list and About sections run after the assertions block above,
 # so their failures are folded in here, at the end, where they can actually fire.
 if [ "${LISTING_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
+if [ "${SOFT_PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
 
 {
-  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0}"
+  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0}"
   echo "engines started: ${STARTED:-0}, segments closed: ${CLOSED:-0}, back segs: ${BACK_SEGS:-0}, front segs: ${FRONT_SEGS:-0}"
   echo "segment tracks: ${TRACKS:-none logged}"
   grep -h "timestamp overlay unavailable\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20

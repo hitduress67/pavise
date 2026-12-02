@@ -16,8 +16,12 @@ concurrency:
 
 jobs:
   apk:
-    name: Rust core + signed APK
+    name: Rust core + signed APK (${{ matrix.flavour }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [github, play]
     steps:
       - uses: actions/checkout@v4
 
@@ -31,24 +35,33 @@ jobs:
           set -euo pipefail
           SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
           echo "SDK=$SDK"
-          if ls -d "$SDK"/ndk/* >/dev/null 2>&1; then
-            echo "NDK already on the runner: $(ls "$SDK/ndk" | tr '\n' ' ')"
+          # build.sh needs NDK r28+ (16 KB page alignment is the default there),
+          # platform android-36 (compileSdk 36) and build-tools 36.0.0
+          # (zipalign -P 16). Install the pinned packages when any is missing.
+          if ls -d "$SDK"/ndk/28.0.12433566 "$SDK"/platforms/android-36 "$SDK"/build-tools/36.0.0 >/dev/null 2>&1; then
+            echo "SDK already has NDK 28.0.12433566, android-36 and build-tools 36.0.0"
           else
             SDKM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)
-            echo "installing NDK via $SDKM"
+            echo "installing pinned SDK packages via $SDKM"
             yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-            "$SDKM" --install "ndk;27.0.12077973" > /dev/null
+            "$SDKM" --install "platforms;android-36" "build-tools;36.0.0" "ndk;28.0.12433566" > /dev/null
           fi
           # build.sh discovers the newest NDK, platform and build-tools itself;
           # fail loudly now if the image is missing one of them.
-          ls -d "$SDK"/platforms/android-* "$SDK"/build-tools/* > /dev/null
-          echo "platform: $(ls -d "$SDK"/platforms/android-* | tail -1)"
-          echo "build-tools: $(ls -d "$SDK"/build-tools/* | tail -1)"
+          ls -d "$SDK"/platforms/android-36 "$SDK"/build-tools/36.0.0 "$SDK"/ndk/28.0.12433566 > /dev/null
+          echo "platform: android-36"
+          echo "build-tools: 36.0.0"
+          echo "ndk: 28.0.12433566"
 
       - name: Host unit tests (no device needed)
         run: cd core && cargo test --release
 
       - name: Build APK
+        env:
+          FLAVOUR: ${{ matrix.flavour }}
+          # The Play flavour must never be signed with the GitHub release keystore,
+          # and CI has no Play upload keystore: build the Play APK unsigned.
+          SIGN: ${{ matrix.flavour == 'play' && '0' || '1' }}
         run: bash ./build.sh
 
       - name: Verify every native symbol resolves
@@ -59,6 +72,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: pavise-apk
+          name: pavise-apk-${{ matrix.flavour }}
           path: dist/*.apk
           if-no-files-found: error

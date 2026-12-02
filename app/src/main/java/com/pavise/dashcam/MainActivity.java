@@ -81,7 +81,10 @@ public class MainActivity extends Activity {
             ui.postDelayed(this::toggle, 1200);
         }
         IconSwitcher.heal(this);
-        setContentView(build());
+        View content = build();
+        setContentView(content);
+        // API 35+ enforces edge-to-edge: draw behind the bars, pad by the insets.
+        Ui.edgeToEdge(this, content);
         Setup.request(this, prefs.getBoolean("audio", true));
         render();
         ui.post(tick);
@@ -421,6 +424,17 @@ public class MainActivity extends Activity {
             public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
                 // Camera2 only accepts stream sizes the camera advertises; 720p is universal.
                 st.setDefaultBufferSize(1280, 720);
+                if (softPreviewActive()) {
+                    // The on-screen path draws through an ImageReader, not this
+                    // TextureView. Attaching this surface would overwrite the
+                    // reader in PreviewCtl; the running preview engine rebuilds
+                    // on the dirty flag and the reader then starves — the probe
+                    // sees no frames at all. The surface becomes available
+                    // asynchronously, so on a slow emulator it lands after the
+                    // 300 ms onResume delay, i.e. after the soft engine has
+                    // already started (API 36, PR #10).
+                    return;
+                }
                 attachPreview(slot, new Surface(st));
                 startPreviewEngine();
                 schedulePreviewPixelCheck();
@@ -433,6 +447,12 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+                if (softPreviewActive()) {
+                    // See above: in the on-screen path PreviewCtl holds the
+                    // ImageReader surface, not this TextureView's — detaching
+                    // here would clear the reader out from under the engine.
+                    return true;
+                }
                 attachPreview(slot, null);
                 return true;
             }
@@ -612,6 +632,16 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * Is the on-screen (ImageReader) preview path in use — via the
+     * software_preview test hook or the Settings preview_mode? The
+     * TextureView listener must not steal the preview surface while this
+     * is true; see onSurfaceTextureAvailable.
+     */
+    private boolean softPreviewActive() {
+        return useSoftPreview || "software".equals(prefs.getString("preview_mode", "auto"));
+    }
+
+    /**
      * Live view while idle. Recording owns the cameras, so a preview-only engine
      * runs whenever nothing is being recorded — otherwise the previews would just
      * be two black rectangles until the user hits Start.
@@ -625,7 +655,7 @@ public class MainActivity extends Activity {
         if (DashcamService.wantRecording || DashcamService.waiting) {
             return;
         }
-        boolean soft = useSoftPreview || "software".equals(prefs.getString("preview_mode", "auto"));
+        boolean soft = softPreviewActive();
         // Opening a camera with no surface to draw on fails and then sits behind the
         // throttle for four seconds of black rectangles. Wait for the view to exist.
         if (!soft && !surfaceReady(previewBack) && !surfaceReady(previewFront)) {

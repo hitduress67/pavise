@@ -47,14 +47,18 @@ jobs:
           set -euo pipefail
           SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
           echo "SDK=$SDK"
-          if ls -d "$SDK"/ndk/* >/dev/null 2>&1; then
-            echo "NDK already on the runner: $(ls "$SDK/ndk" | tr '\n' ' ')"
+          # build.sh needs NDK r28+ (16 KB page alignment is the default there),
+          # platform android-36 (compileSdk 36) and build-tools 36.0.0
+          # (zipalign -P 16). Install the pinned packages when any is missing.
+          if ls -d "$SDK"/ndk/28.0.12433566 "$SDK"/platforms/android-36 "$SDK"/build-tools/36.0.0 >/dev/null 2>&1; then
+            echo "SDK already has NDK 28.0.12433566, android-36 and build-tools 36.0.0"
           else
             SDKM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)
+            echo "installing pinned SDK packages via $SDKM"
             yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-            "$SDKM" --install "ndk;27.0.12077973" > /dev/null
+            "$SDKM" --install "platforms;android-36" "build-tools;36.0.0" "ndk;28.0.12433566" > /dev/null
           fi
-          ls -d "$SDK"/platforms/android-* "$SDK"/build-tools/* > /dev/null
+          ls -d "$SDK"/platforms/android-36 "$SDK"/build-tools/36.0.0 "$SDK"/ndk/28.0.12433566 > /dev/null
 
       - name: Build the emulator ABI
         # No release.keystore in CI, so build.sh generates a throwaway one: Android
@@ -85,6 +89,10 @@ jobs:
       - name: Run the app on an emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
+          # The emulator boots with -no-audio, so its mic opens but delivers
+          # nothing; without this the hardened audio checks in
+          # emulator-smoke.sh fail the run for want of a microphone the
+          # emulator was told not to have. (Same env as main's workflow.)
           PAVISE_EMULATOR_NO_AUDIO: "1"
         with:
           api-level: ${{ matrix.api-level }}
@@ -110,5 +118,114 @@ jobs:
             screenshot-*.png
             logcat-*.txt
             pavise-*.txt
+            ui.log
             smoke-result.txt
+          if-no-files-found: warn
+
+  install-play:
+    # The Play flavour has its own package (com.pavise.dashcam.play) and its own
+    # signing key, so the GitHub leg cannot stand in for it: install the Play APK
+    # and prove it launches and stays alive. No recording assertions — the GitHub
+    # leg already covers the engine, and a second full record run doubles the
+    # emulator time.
+    name: Install Play flavour on Android ${{ matrix.api-level }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [30, 36]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (x86_64 for the emulator)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Android SDK + NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          echo "SDK=$SDK"
+          # build.sh needs NDK r28+ (16 KB page alignment is the default there),
+          # platform android-36 (compileSdk 36) and build-tools 36.0.0
+          # (zipalign -P 16). Install the pinned packages when any is missing.
+          if ls -d "$SDK"/ndk/28.0.12433566 "$SDK"/platforms/android-36 "$SDK"/build-tools/36.0.0 >/dev/null 2>&1; then
+            echo "SDK already has NDK 28.0.12433566, android-36 and build-tools 36.0.0"
+          else
+            SDKM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)
+            echo "installing pinned SDK packages via $SDKM"
+            yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+            "$SDKM" --install "platforms;android-36" "build-tools;36.0.0" "ndk;28.0.12433566" > /dev/null
+          fi
+          ls -d "$SDK"/platforms/android-36 "$SDK"/build-tools/36.0.0 "$SDK"/ndk/28.0.12433566 > /dev/null
+
+      - name: Throwaway Play upload keystore
+        # build.sh refuses to sign the Play flavour with the GitHub release
+        # keystore, and CI has no Play upload keystore: mint a throwaway one so
+        # the Play APK is signed and installable.
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/play.keystore" \
+            -alias pavise-play -keyalg RSA -keysize 2048 -validity 365 \
+            -storepass pavise-play -keypass pavise-play \
+            -dname "CN=Pavise CI, OU=Build, O=Pavise, C=US" > /dev/null 2>&1
+          echo "PLAY_KEYSTORE=$RUNNER_TEMP/play.keystore" >> "$GITHUB_ENV"
+          echo "PLAY_KS_PASS=pavise-play" >> "$GITHUB_ENV"
+
+      - name: Build the Play flavour
+        env:
+          FLAVOUR: play
+        run: ABI=x86_64 bash ./build.sh
+
+      - name: Verify symbols for x86_64
+        run: TRIPLE=x86_64-linux-android python3 check_symbols.py core/target/x86_64-linux-android/release/libpavise.so
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+
+      - name: ffmpeg (to measure whether the recording has picture and sound)
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -1
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Install the Play APK on an emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          FLAVOUR: play
+          PKG: com.pavise.dashcam.play
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: google_apis
+          arch: x86_64
+          force-avd-creation: false
+          disable-animations: true
+          # virtualscene renders through GLES, and on a headless swiftshader host that
+          # fails (the emulator log fills with "Failed to create EGL fence sync"), so
+          # the camera delivers no frames at all. The synthetic `emulated` camera does
+          # not need a working GL pipeline.
+          emulator-options: >-
+            -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+            -camera-back emulated -camera-front emulated
+          script: bash scripts/emulator-smoke.sh --install-only
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-evidence-play-${{ matrix.api-level }}
+          path: |
+            screenshot-*.png
+            logcat-*.txt
+            pavise-*.txt
           if-no-files-found: warn

@@ -8,6 +8,11 @@
         <item name="android:colorPrimaryDark">#000000</item>
         <item name="android:colorAccent">#E2622B</item>
         <item name="android:windowBackground">#000000</item>
+        <!-- API 35+ (targetSdk 35+) enforces edge-to-edge: the bars go transparent and
+             these two colours are ignored. Kept for API 26-34, where they still paint
+             the bars. The window background above is black, so content drawn behind the
+             bars keeps the OLED look; Ui.edgeToEdge() pads content by the real insets
+             so nothing sits under a bar. -->
         <item name="android:statusBarColor">#000000</item>
         <item name="android:navigationBarColor">#000000</item>
         <item name="android:windowLightStatusBar">false</item>

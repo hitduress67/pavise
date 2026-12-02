@@ -44,7 +44,14 @@ phone, and Pavise never sends them anywhere.
 
 ## Get Pavise
 
-**Google Play — coming soon.** The Play version is in preparation.
+**Google Play — coming soon.** The Play version is in preparation. It
+installs from the Play Store as `com.pavise.dashcam.play` and updates
+through Play — it has no in-app update check and no Obtainium support. It
+is the same recorder; the only differences are the ones Play requires: the
+battery-exemption step opens the system settings list instead of asking
+directly, and there is no sideloaded-APK install path. The Play and GitHub
+versions are separate apps, so switching between them means uninstalling
+one and installing the other.
 
 **Today, from GitHub:**
 
@@ -72,8 +79,9 @@ phone, and Pavise never sends them anywhere.
 ## What it does
 
 **Records in the background.** Swiping the app out of recents does not stop
-it. It keeps going with the screen off, and after a reboot it resumes or
-shows a notification to resume.
+it. It keeps going with the screen off, and after a reboot it shows a
+notification to resume recording — Android will not let a rebooted phone
+start a camera foreground service on its own.
 
 **Keeps the last N minutes.** Your drive is saved as short clips in a loop —
 15 minutes by default, up to a full day if you want. The oldest clips are
@@ -131,8 +139,9 @@ shows the road.)
 ## Privacy
 
 Recordings stay on the device. There is no analytics, no account, no cloud
-upload and no background network. The only network call Pavise ever makes is
-**Check for updates**, and only when you tap it. See [PRIVACY.md](PRIVACY.md).
+upload and no background network. The only network call in the GitHub build
+is **Check for updates**, and only when you tap it. The Play build makes no
+network calls at all. See [PRIVACY.md](PRIVACY.md).
 
 ## For developers
 
@@ -143,17 +152,27 @@ welcome — start with [CONTRIBUTING.md](CONTRIBUTING.md) and the
 The camera, encoder and retention engine are written in Rust (Camera2 NDK,
 MediaCodec, MediaMuxer). A small Java shell owns the activity, the
 foreground service and the permission flow. There is no Gradle, no CameraX
-and no Kotlin. Package `com.pavise.dashcam`, minSdk 26, targetSdk 34,
+and no Kotlin. Package `com.pavise.dashcam` (GitHub),
+`com.pavise.dashcam.play` (Google Play), minSdk 26, targetSdk 36,
 arm64-v8a. Current release: 0.14.1.
 
 Build from source (needs Rust with the `aarch64-linux-android` target,
-Android SDK build-tools, platform 34 and NDK 27):
+Android SDK build-tools 35+, platform 36 and NDK r28+
+(`sdkmanager --install "ndk;28.2.13676358" "platforms;android-36" "build-tools;36.0.0"`)):
 
 ```bash
 rustup target add aarch64-linux-android
-./build.sh                    # -> dist/Pavise-0.14.1-arm64-v8a.apk
+./build.sh                    # -> dist/Pavise-0.14.1-github-arm64-v8a.apk
 ABI=x86_64 SIGN=0 ./build.sh  # emulator/CI ABI, unsigned
+FLAVOUR=play SIGN=0 ./build.sh  # Play flavour (package com.pavise.dashcam.play), unsigned
 ```
+
+`build.sh` runs `cargo`, then `aapt2`, `javac`, `d8`, `zipalign` and
+`apksigner`, using the SDK from `ANDROID_SDK_ROOT` or `ANDROID_NDK_HOME`.
+Signing uses `release.keystore`; if it is missing, a throwaway key is
+generated so the build still completes, which is what CI does. The Play
+flavour never uses that keystore: it needs `PLAY_KEYSTORE` (the Play upload
+key) or `SIGN=0`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to verify a change and how
 releases are made.

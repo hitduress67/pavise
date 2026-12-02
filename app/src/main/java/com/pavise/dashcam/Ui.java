@@ -1,11 +1,16 @@
 package com.pavise.dashcam;
 
+import android.app.Activity;
 import android.content.Context;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -31,6 +36,49 @@ final class Ui {
 
     static int dp(Context c, float v) {
         return Math.round(v * c.getResources().getDisplayMetrics().density);
+    }
+
+    /**
+     * Edge-to-edge for every screen. Targeting API 35+ makes the platform enforce it:
+     * the window draws behind the status and navigation bars and
+     * {@code statusBarColor} / {@code navigationBarColor} are ignored, so the only
+     * correct fix is to pad the content root by the real insets.
+     *
+     * <p>Call once, after {@code setContentView()}, with the view {@code build()}
+     * returned (the ScrollView on the list screens, the LinearLayout in
+     * PlayerActivity). The view's own padding is kept and the insets are added to
+     * it, so the fixed dp in each {@code build()} still applies. The display cutout
+     * is folded into the top inset. Bars stay light-iconed: the whole UI is black
+     * (see {@link #BG}), so dark icons would be invisible.
+     *
+     * <p>No-op below API 30 ({@code setDecorFitsSystemWindows} does not exist there):
+     * on API 26-29 the theme's opaque black bars apply and nothing changes. The
+     * API 30+ calls are guarded the same way the rest of the codebase guards
+     * NotificationChannel creation (DashcamService, BootReceiver).
+     */
+    static void edgeToEdge(Activity a, View root) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        a.getWindow().setDecorFitsSystemWindows(false);
+        WindowInsetsController ic = a.getWindow().getInsetsController();
+        if (ic != null) {
+            ic.setSystemBarsAppearance(0,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        }
+        final int baseL = root.getPaddingLeft();
+        final int baseT = root.getPaddingTop();
+        final int baseR = root.getPaddingRight();
+        final int baseB = root.getPaddingBottom();
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+            Insets cut = insets.getInsets(WindowInsets.Type.displayCutout());
+            v.setPadding(baseL + bars.left,
+                    baseT + Math.max(bars.top, cut.top),
+                    baseR + bars.right,
+                    baseB + Math.max(bars.bottom, cut.bottom));
+            return insets;
+        });
+        root.requestApplyInsets();
     }
 
     static GradientDrawable round(int fill, int radiusPx) {
