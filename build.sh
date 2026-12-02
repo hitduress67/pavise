@@ -141,7 +141,6 @@ pub const GIT_BRANCH: &str = "$GIT_BRANCH";
 EOF
 echo "==> build identity: $GIT_SHA ($GIT_BRANCH)"
 
-echo "==> rust ($TRIPLE)"
 cd "$ROOT/core"
 # Exactly one flavour feature: --no-default-features so `play` never
 # silently also enables `github` (cargo features are additive).
