@@ -144,6 +144,15 @@ LIBPAVISE_SO=""
 if command -v unzip >/dev/null 2>&1; then
   unzip -p "$APK" lib/x86_64/libpavise.so > /tmp/libpavise.so 2>/dev/null && LIBPAVISE_SO=/tmp/libpavise.so
 fi
+# A failed extraction must fail the run, not silently downgrade every
+# feature-gated check to WARN: the API 30 leg of PR #12 passed TIMESTAMP
+# while the overlay was unavailable, because the EGL gate never saw the
+# string and the stamp check became warn-only. If we cannot inspect the
+# .so, no gate can be trusted.
+if [ -z "${LIBPAVISE_SO:-}" ] || ! [ -s "$LIBPAVISE_SO" ] || ! command -v strings >/dev/null 2>&1; then
+  echo "FAIL: could not extract libpavise.so (or 'strings' is missing) — feature gates cannot be probed"
+  exit 1
+fi
 if so_has "EGL window surface attached"; then
   echo "  this build contains the EGL timestamp burn-in path — stamp checks are hard"
 else
@@ -420,6 +429,45 @@ if [ -s clip-back.mp4 ] && command -v ffmpeg >/dev/null 2>&1; then
     | grep -o "YAVG=[0-9.]*" | tr '\n' ' ' || true)
   echo "clip brightness:     ${LUMA:-unknown}"
 fi
+if [ -s clip-back.mp4 ] && command -v ffmpeg >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  # The S23 FE compositor bug (2026-12-02): the encoder misread RGBA as
+  # YUV, so every frame was horizontal stripes — flat along each row,
+  # varying down the rows — with no camera image and no stamp. A flat
+  # test pattern is not stripes (both variances ~0); a real scene varies
+  # across columns too. Fail only on the stripe signature.
+  ffmpeg -v error -ss 2 -i clip-back.mp4 -frames:v 1 \
+    -vf "scale=320:180,format=gray" -f rawvideo -y /tmp/stripe.raw 2>/dev/null || true
+  STRIPE=$(python3 - <<'PYEOF3'
+import statistics
+import sys
+try:
+    d = open("/tmp/stripe.raw", "rb").read()
+except OSError:
+    print("no-frame"); sys.exit(0)
+if len(d) != 320 * 180:
+    print("no-frame"); sys.exit(0)
+rows = [[d[y * 320 + x] for x in range(320)] for y in range(180)]
+cols = [[d[y * 320 + x] for y in range(180)] for x in range(320)]
+rowmean = [sum(r) / len(r) for r in rows]
+colmean = [sum(c) / len(c) for c in cols]
+print(f"colstd={statistics.pstdev(colmean):.2f} rowstd={statistics.pstdev(rowmean):.2f}")
+PYEOF3
+)
+  echo "  frame content: ${STRIPE:-unknown}"
+  COLSTD=$(printf '%s' "$STRIPE" | sed -n 's/.*colstd=\([0-9.]*\).*/\1/p')
+  ROWSTD=$(printf '%s' "$STRIPE" | sed -n 's/.*rowstd=\([0-9.]*\).*/\1/p')
+  if [ -z "${COLSTD:-}" ] || [ "$STRIPE" = "no-frame" ]; then
+    echo "  WARN: could not extract a frame for the stripe check — not a pass"
+  elif awk "BEGIN{exit !($COLSTD < 2.0 && $ROWSTD > 8.0)}"; then
+    echo "FAIL: recorded frames are horizontal stripes, not a camera image (colstd=$COLSTD rowstd=$ROWSTD)"
+    STRIPE_FAIL=1
+    FAIL=1
+  else
+    echo "PASS: recorded frames have real horizontal structure (colstd=$COLSTD rowstd=$ROWSTD)"
+  fi
+else
+  echo "  stripe check skipped (no back clip / ffmpeg / python3) — not a pass"
+fi
 
 say "timestamp: is the stamp actually burned into the frames?"
 # The stamp is white text on a dark pill, bottom-left, redrawn once a second.
@@ -440,10 +488,15 @@ if so_has "EGL window surface attached"; then
     TIMESTAMP_FAIL=1
   fi
   if [ -s clip-back.mp4 ] && command -v ffmpeg >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    # Crop is the stamp's true footprint, not the whole bottom-left
+    # quadrant: overlay_quad draws the 640x48 bitmap 16 px from the
+    # bottom-left, capped at 0.4x the video width. The old half-width
+    # crop passed vacuously — the emulator's test pattern has white
+    # pixels in it even with no stamp burned in.
     ffmpeg -v error -ss 10 -i clip-back.mp4 -frames:v 1 \
-      -vf "crop=iw/2:ih/8:0:ih*7/8,format=gray" -f rawvideo -y /tmp/stamp-a.raw 2>/dev/null || true
+      -vf "crop=iw/3:ih/16:0:ih*15/16,format=gray" -f rawvideo -y /tmp/stamp-a.raw 2>/dev/null || true
     ffmpeg -v error -ss 13 -i clip-back.mp4 -frames:v 1 \
-      -vf "crop=iw/2:ih/8:0:ih*7/8,format=gray" -f rawvideo -y /tmp/stamp-b.raw 2>/dev/null || true
+      -vf "crop=iw/3:ih/16:0:ih*15/16,format=gray" -f rawvideo -y /tmp/stamp-b.raw 2>/dev/null || true
     STAMP=$(python3 - "$@" <<'PYEOF2'
 import sys
 try:
@@ -531,15 +584,25 @@ FRONT_SEGS=$(cat pavise-*.txt 2>/dev/null | grep -c "segment open: .*_front.mp4"
 echo "segments opened:     back=${BACK_SEGS:-0} front=${FRONT_SEGS:-0} (mode=both expects both >= 1)"
 if [ "${BACK_SEGS:-0}" -lt 1 ]; then
   echo "FAIL: no back-camera segment opened in both-mode"
+  NOFRAME_FAIL=1
   FAIL=1
 fi
 if [ "${FRONT_SEGS:-0}" -lt 1 ]; then
   echo "FAIL: no front-camera segment opened in both-mode"
+  NOFRAME_FAIL=1
   FAIL=1
 fi
-if grep -q "capture session closed without ever delivering a frame" pavise-*.txt 2>/dev/null; then
+# Scope to the recording phase: pavise-recording.txt also holds the
+# preview-only engine, whose session can close without a frame when the
+# engine is stopped mid-rebuild (a teardown race, not a recording
+# failure). Only a zero-frame close after the recording engine started
+# fails the run — and it is counted, so the summary file shows it
+# (the old direct FAIL left all counters at zero).
+awk '/engine start.*preview=false/{f=1} f' pavise-recording.txt > /tmp/pavise-rec-phase.txt 2>/dev/null || true
+if grep -q "capture session closed without ever delivering a frame" /tmp/pavise-rec-phase.txt 2>/dev/null; then
   echo "FAIL: a camera session closed without ever delivering a frame"
-  grep -h "capture session closed without ever delivering a frame" pavise-*.txt | tail -2
+  grep -h "capture session closed without ever delivering a frame" /tmp/pavise-rec-phase.txt | tail -2
+  NOFRAME_FAIL=1
   FAIL=1
 fi
 BACK_FILES=$(adb shell "ls $DIR/*_back.mp4 2>/dev/null" | wc -l | tr -d ' \r')
@@ -553,6 +616,11 @@ if [ "${AUDIO_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${TIMESTAMP_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${CLOSED:-0}" -lt 1 ]; then
   echo "FAIL: no segment was finalised — camera or encoder produced no frames"
+  # Attribute it: the run failed for zero segments, so the NOFRAME
+  # counter must say so — the old code set FAIL but left NOFRAME=0,
+  # and the summary then hid the failure mode (API 36, 2026-12-02:
+  # zero segments, all counters zero).
+  NOFRAME_FAIL=1
   FAIL=1
 fi
 # Audio is on by default, so a segment without the AAC track is a regression, not a setting.
@@ -667,17 +735,31 @@ dump_logcat after-killtest
 say "the recordings list must show frames and offer delete"
 adb shell am force-stop "$PKG" >/dev/null 2>&1
 adb shell am start -W -n "$PKG/.RecordingsActivity" >/dev/null 2>&1
-sleep 5
 adb exec-out screencap -p > screenshot-4-recordings.png
-adb root >/dev/null 2>&1 && sleep 2
-THUMBS=$(adb shell "ls /data/data/$PKG/files/thumbs 2>/dev/null | wc -l" | tr -d '\r')
+# Poll, don't snapshot once: thumbnails are generated lazily per clip by
+# MediaMetadataRetriever, and a cold-started activity on a slow leg can
+# take well past 5 s to render its first row — the API 36 leg failed
+# LISTING on a single 5 s check (2026-12-02) with segments present and
+# the list otherwise healthy. Wait up to 30 s for a thumbnail AND both
+# row buttons before calling it broken.
+THUMBS=0
+HAVE_DELETE=0
+HAVE_PLAY=0
+for _ in $(seq 1 6); do
+  sleep 5
+  adb root >/dev/null 2>&1 || true
+  THUMBS=$(adb shell "ls /data/data/$PKG/files/thumbs 2>/dev/null | wc -l" | tr -d '\r')
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
+  adb pull /sdcard/ui.xml /tmp/ui-rec.xml >/dev/null 2>&1
+  if grep -q 'text="Delete"' /tmp/ui-rec.xml 2>/dev/null; then HAVE_DELETE=1; fi
+  if grep -q 'text="Play"' /tmp/ui-rec.xml 2>/dev/null; then HAVE_PLAY=1; fi
+  if [ "${THUMBS:-0}" -ge 1 ] && [ "$HAVE_DELETE" = "1" ] && [ "$HAVE_PLAY" = "1" ]; then break; fi
+done
 echo "clip thumbnails:     ${THUMBS:-0} cached"
 if [ "${THUMBS:-0}" -lt 1 ]; then
   echo "FAIL: no clip thumbnails were generated for the recordings list"
   LISTING_FAIL=1
 fi
-adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
-adb pull /sdcard/ui.xml /tmp/ui-rec.xml >/dev/null 2>&1
 for WANT in Delete Play; do
   if grep -q "text=\"$WANT\"" /tmp/ui-rec.xml 2>/dev/null; then
     echo "PASS: the recordings row offers '$WANT'"
@@ -756,10 +838,10 @@ if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${SOFT_PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
 
 {
-  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0}"
+  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0} NOFRAME=${NOFRAME_FAIL:-0} STRIPE=${STRIPE_FAIL:-0}"
   echo "engines started: ${STARTED:-0}, segments closed: ${CLOSED:-0}, back segs: ${BACK_SEGS:-0}, front segs: ${FRONT_SEGS:-0}"
   echo "segment tracks: ${TRACKS:-none logged}"
-  grep -h "timestamp overlay unavailable\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20
+  grep -h "timestamp overlay unavailable\|timestamp overlay: first bitmap received\|timestamp overlay stalled\|fresh RGBA encoder\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20
 } > smoke-result.txt
 if [ "$FAIL" -ne 0 ]; then
   say "diagnosis"

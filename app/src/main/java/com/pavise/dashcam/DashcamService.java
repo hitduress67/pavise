@@ -324,12 +324,20 @@ public class DashcamService extends Service {
             cfg.put("audio", recAudio);
             cfg.put("dual_audio", getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
                     .getBoolean("dual_audio", false));
-            cfg.put("timestamp_overlay", getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
-                    .getBoolean("timestamp_overlay", false));
+            boolean timestampOn = getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
+                    .getBoolean("timestamp_overlay", false);
+            cfg.put("timestamp_overlay", timestampOn);
             cfg.put("max_age_days", recMaxAge);
             File dir = Storage.writeDir(this);
             boolean ok = NativeBridge.nativeStart(cfg.toString(), dir.getAbsolutePath());
             isRunning = ok;
+            if (ok && timestampOn) {
+                // The overlay bitmap is rendered by Java; the native
+                // compositor samples it once a second. Nothing ever
+                // called start() before, so no stamp was ever drawn even
+                // with the setting on (S23 FE, 2026-12-02).
+                TimestampOverlay.start();
+            }
             // Surface any .part files the engine stashed on this start, so
             // the main screen can say so instead of silently keeping them.
             // (MainActivity wiring is a follow-up: read recoveredNote in
@@ -642,6 +650,7 @@ public class DashcamService extends Service {
         } catch (Throwable t) {
             Log.e(TAG, "nativeStop failed", t);
         }
+        TimestampOverlay.stop();
         isRunning = false;
         releaseWakeLock();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -685,6 +694,7 @@ public class DashcamService extends Service {
                 NativeBridge.nativeStop();
             } catch (Throwable ignored) {
             }
+            TimestampOverlay.stop();
             isRunning = false;
         }
         migrating = false;

@@ -96,6 +96,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+/// Serialises EGL setup across the camera threads. Both threads call
+/// `setup()` on the shared `EGL_DEFAULT_DISPLAY`, and concurrent
+/// initialisation on SwiftShader (API 30, 2026-12-02) made BOTH threads
+/// fail `eglMakeCurrent` with BAD_MATCH (0x3009) 6 ms apart. The lock is
+/// held only for setup; rendering runs unlocked on the render thread.
+static EGL_SETUP_LOCK: Mutex<()> = Mutex::new(());
+
 use jni::objects::{GlobalRef, JValue};
 use jni::{JavaVM, JNIEnv};
 use ndk_sys::{
@@ -103,6 +110,7 @@ use ndk_sys::{
     ANativeWindow_release, ANativeWindow_setBuffersGeometry,
 };
 
+use crate::log;
 use crate::overlay;
 
 use ffi::*;
@@ -349,12 +357,25 @@ mod ffi {
 // ---------------------------------------------------------------------------
 
 /// `prio`: 4 = INFO, 5 = WARN, 6 = ERROR (android/log.h).
+///
+/// Every line is mirrored into pavise.log as well as logcat: the log the
+/// user pastes from the device is pavise.log, which has no logcat, so an
+/// EGL attach that only reached logcat looked like the compositor never
+/// ran at all (S23 FE, 2026-12-02 — no "EGL window surface attached"
+/// anywhere in pavise.log, while the front camera had in fact attached).
+/// The file sink is a no-op until Recorder::start sets it, so early
+/// lines are simply lost, never fatal.
 fn gl_log(prio: c_int, msg: &str) {
     let tag = CString::new("Pavise").unwrap_or_else(|_| CString::new("Pavise").unwrap());
     let text =
         CString::new(msg).unwrap_or_else(|_| CString::new("Pavise: <log message contained NUL>").unwrap());
     unsafe {
         ndk_sys::__android_log_write(prio, tag.as_ptr(), text.as_ptr());
+    }
+    if prio >= 5 {
+        log::warn(&format!("[egl] {}", msg));
+    } else {
+        log::info(&format!("[egl] {}", msg));
     }
 }
 
@@ -573,6 +594,9 @@ struct GlState {
     /// new one (~once a second).
     overlay: Option<overlay::OverlayBitmap>,
     overlay_dirty: bool,
+    /// Logged once when the first stamp bitmap arrives from Java, so the
+    /// log can prove the Java-to-Rust handoff happened.
+    overlay_first_logged: bool,
     last_ts: i64,
     swap_failures: u32,
 }
@@ -602,7 +626,13 @@ impl Drop for GlState {
                 if self.context != EGL_NO_CONTEXT {
                     let _ = eglDestroyContext(self.display, self.context);
                 }
-                let _ = eglTerminate(self.display);
+                // Never eglTerminate here: the display is EGL_DEFAULT_DISPLAY,
+                // shared with the other camera thread. Terminating it while
+                // that thread is mid-setup poisons its eglMakeCurrent with
+                // BAD_MATCH (API 30, 2026-12-02 — both cameras failed 0x3009
+                // 6 ms apart after one thread's setup abort terminated the
+                // display). The display stays initialised for the process;
+                // eglInitialize is idempotent, so a later setup just reuses it.
             }
         }
         // `surface_texture` (GlobalRef) deletes its global ref on drop.
@@ -762,6 +792,10 @@ impl GlCompositor {
         width: i32,
         height: i32,
     ) -> Result<(GlState, *mut ANativeWindow), String> {
+        // Serialise EGL setup across the camera threads (see EGL_SETUP_LOCK).
+        // The guard lives for the whole of setup: every early return below
+        // drops it on the way out.
+        let _setup_guard = EGL_SETUP_LOCK.lock().ok();
         unsafe {
             let display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
             if display == EGL_NO_DISPLAY {
@@ -839,7 +873,6 @@ impl GlCompositor {
             }
             if configs.is_empty() {
                 let e = egl_error();
-                let _ = eglTerminate(display);
                 return Err(format!("eglChooseConfig found no recordable ES2 config: {e}"));
             }
             let config = configs[0];
@@ -852,16 +885,15 @@ impl GlCompositor {
             let context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctx_attribs.as_ptr());
             if context == EGL_NO_CONTEXT {
                 let e = egl_error();
-                let _ = eglTerminate(display);
                 return Err(format!("eglCreateContext failed: {e}"));
             }
-            // From here on, unwind is just "destroy context + terminate":
-            // every GL object dies with the context.
+            // From here on, unwind is just "destroy context": every GL
+            // object dies with the context. Never eglTerminate the shared
+            // display on failure — see GlState::drop.
             let abort = |display: EGLDisplay, context: EGLContext| {
                 if context != EGL_NO_CONTEXT {
                     let _ = eglDestroyContext(display, context);
                 }
-                let _ = eglTerminate(display);
             };
 
             // Make the context current on THIS thread so the SurfaceTexture
@@ -1010,6 +1042,7 @@ impl GlCompositor {
                     height,
                     overlay: None,
                     overlay_dirty: false,
+                    overlay_first_logged: false,
                     last_ts: -1,
                     swap_failures: 0,
                 },
@@ -1142,32 +1175,44 @@ fn render_thread_main(
 }
 
 fn attach_surface(state: &mut GlState, window: *mut ANativeWindow) -> Result<(), String> {
+    // Serialise window-surface creation across the camera threads, like
+    // setup: two concurrent eglCreateWindowSurface calls raced into
+    // BAD_ALLOC on the second camera (API 36 emulator relaunch,
+    // 2026-12-02). The guard lives for the whole attach.
+    let _attach_guard = EGL_SETUP_LOCK.lock().ok();
     unsafe {
         if state.window_surface != EGL_NO_SURFACE {
             let _ = eglDestroySurface(state.display, state.window_surface);
             state.window_surface = EGL_NO_SURFACE;
         }
-        // The encoder window's format is 34 (IMPLEMENTATION_DEFINED) on
+        // Assert the RGBA geometry here, after the encoder has started —
+        // never before start (see open_encoder_rgba in rec.rs). The
+        // encoder window's format is 34 (IMPLEMENTATION_DEFINED) on
         // the S23 FE while every recordable config is visual id 1
         // (RGBA_8888): no config can match the untouched window, and
-        // trying more configs will never work. Set the format to
-        // RGBA_8888 now — valid only here, where the caller guarantees
-        // the window is disconnected from the camera (probe session
-        // closed first, see rec.rs) and EGL is its sole producer: the
-        // camera feeds a SurfaceTexture, never this window. The status
-        // and the re-read format are logged so a failure names itself.
-        let mut wfmt = ANativeWindow_getFormat(window);
-        if wfmt != 1 {
-            let r = ANativeWindow_setBuffersGeometry(window, state.width, state.height, 1);
-            let after = ANativeWindow_getFormat(window);
-            gl_log(
-                4,
-                &format!(
-                    "EGL attach: encoder window format {wfmt} -> RGBA_8888 (setBuffersGeometry status {r}, format now {after})",
-                ),
-            );
-            wfmt = after;
-        }
+        // trying more configs will never work. Always assert, even
+        // when getFormat already reads 1: the reading can reflect a
+        // stale default while the queue's negotiated state differs, and
+        // asserting it immediately before eglCreateWindowSurface is
+        // the ordering that recorded fine on API 30 and 36 in the old
+        // flow. Setting it before start instead left the surface
+        // unswappable on the API 36 emulator (eglSwapBuffers BAD_MATCH
+        // 0x300d on every frame, zero segments — 2026-12-02). The
+        // status and the re-read format are logged so a failure names
+        // itself. The encoder behind this window must also be fresh —
+        // one that has never consumed a YUV frame (see open_encoder_rgba
+        // in rec.rs). An encoder that latched YUV from the probe and is
+        // then switched to RGBA misreads the composited frames as YUV
+        // (horizontal stripe corruption, S23 FE 2026-12-02).
+        let wfmt_before = ANativeWindow_getFormat(window);
+        let r = ANativeWindow_setBuffersGeometry(window, state.width, state.height, 1);
+        let wfmt = ANativeWindow_getFormat(window);
+        gl_log(
+            4,
+            &format!(
+                "EGL attach: encoder window format {wfmt_before} -> RGBA_8888 (setBuffersGeometry status {r}, format now {wfmt})",
+            ),
+        );
         let configs = state.configs.clone();
         let total = configs.len();
         gl_log(
@@ -1277,6 +1322,16 @@ fn pump_frame(env: &mut JNIEnv, state: &mut GlState) -> Result<(), String> {
 
     // 2. Pick up a fresh stamp if Java rendered one.
     if let Some(bm) = overlay::take() {
+        if !state.overlay_first_logged {
+            state.overlay_first_logged = true;
+            gl_log(
+                4,
+                &format!(
+                    "timestamp overlay: first bitmap received ({}x{})",
+                    bm.width, bm.height
+                ),
+            );
+        }
         state.overlay = Some(bm);
         state.overlay_dirty = true;
     }
