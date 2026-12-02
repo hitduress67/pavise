@@ -24,13 +24,13 @@ DIST="$ROOT/dist"
 
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/android-sdk}}"
 BT="${BUILD_TOOLS:-$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1)}"
-PLATFORM="${PLATFORM_JAR:-$(ls -d "$SDK"/platforms/android-* 2>/dev/null | sort -V | tail -1)/android.jar}"
-
-# compileSdk 36: pin the platform jar instead of silently taking whatever is newest.
-case "$PLATFORM" in
-  */platforms/android-36/android.jar) ;;
-  *) echo "platform android-36 required (compileSdk 36); PLATFORM_JAR=$PLATFORM" >&2; exit 1 ;;
-esac
+# compileSdk 36: resolve the platform jar by exact name. The runner image
+# now ships android-37 previews alongside android-36, so "newest platform"
+# no longer means android-36 — taking it silently compiled against a beta
+# platform jar, and the old guard that rejected anything but android-36 died
+# instantly on the new image (Dec 2026: android-37.2-beta3 is newest).
+PLATFORM="${PLATFORM_JAR:-$SDK/platforms/android-36/android.jar}"
+[ -f "$PLATFORM" ] || { echo "platform android-36 required (compileSdk 36); missing $PLATFORM" >&2; exit 1; }
 
 # NDK r28+ is required: 16 KB ELF alignment is the default there, and Android 16
 # refuses to load a 64-bit native library whose LOAD segments are 4 KB aligned.
@@ -41,6 +41,14 @@ esac
 # only if it is itself r28+.
 pick_ndk() {
   local cand rev major
+  # Prefer the pinned NDK the workflow installs (28.0.12433566): deterministic,
+  # and it is the toolchain the build was verified against. The runner image
+  # now also ships NDK 29/30, so "newest r28+" would silently pick an
+  # unverified toolchain.
+  if [ -d "$SDK/ndk/28.0.12433566" ]; then
+    echo "$SDK/ndk/28.0.12433566"
+    return 0
+  fi
   for cand in $(ls -d "$SDK"/ndk/* 2>/dev/null | sort -Vr); do
     rev="$(sed -n 's/^Pkg.Revision *= *//p' "$cand/source.properties" 2>/dev/null || true)"
     major="${rev%%.*}"
