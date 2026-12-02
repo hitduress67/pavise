@@ -7,6 +7,26 @@
 //! Android-only modules below are gated so `cargo test` works without the NDK.
 mod util;
 
+/// Distribution flavour, selected by build.sh via `--features`.
+///
+/// The engine behaves identically in both flavours today: nothing in the
+/// recorder phones home, installs APKs or reads location. The constant
+/// exists so a future Play-only restriction has one place to land, and so
+/// `cargo test` proves both feature sets compile. build.sh passes exactly
+/// one feature; if both were ever enabled, `play` wins.
+#[cfg(feature = "play")]
+pub const FLAVOUR: &str = "play";
+#[cfg(not(feature = "play"))]
+pub const FLAVOUR: &str = "github";
+
+#[cfg(test)]
+mod flavour_tests {
+    #[test]
+    fn flavour_is_known() {
+        assert!(matches!(super::FLAVOUR, "github" | "play"));
+    }
+}
+
 /// Shared-microphone fan-out for dual audio. Platform-independent (no NDK
 /// calls), so it is unit-tested on the host like `util`.
 mod audio;
@@ -218,6 +238,7 @@ mod android_api {
 
             let st = stats();
             st.set_error("");
+            crate::log::info(&format!("pavise engine start, flavour {}", crate::FLAVOUR));
 
             let mut guard = ENGINE
                 .lock()

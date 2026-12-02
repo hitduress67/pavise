@@ -62,6 +62,10 @@ public class PlayerActivity extends Activity {
 
         root.addView(video);
         setContentView(root);
+        // API 35+ enforces edge-to-edge: draw behind the bars, pad by the insets.
+        // The video keeps the remaining space; the MediaController sits above the
+        // navigation bar instead of behind it.
+        Ui.edgeToEdge(this, root);
 
         if (uri == null) {
             Toast.makeText(this, "No clip to play", Toast.LENGTH_SHORT).show();

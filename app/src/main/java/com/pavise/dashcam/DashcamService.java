@@ -152,13 +152,8 @@ public class DashcamService extends Service {
             audioNote = "";
         }
         if (micOk && "both".equals(mode)) {
-            // One microphone, two files. Dual audio (Settings, opt-in)
-            // puts sound in both; otherwise the rear file carries it.
-            boolean dual = getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
-                    .getBoolean("dual_audio", false);
-            audioNote = dual
-                    ? "Sound is recorded in both cameras' files"
-                    : "Sound is recorded in the back camera's file (one microphone)";
+            // One microphone, two files: the rear file carries the sound.
+            audioNote = "Sound is recorded in the back camera's file (one microphone)";
         }
         useMic = micOk;
 
@@ -322,8 +317,6 @@ public class DashcamService extends Service {
             cfg.put("bitrate", bitrate);
             cfg.put("fps", fps);
             cfg.put("audio", recAudio);
-            cfg.put("dual_audio", getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
-                    .getBoolean("dual_audio", false));
             cfg.put("timestamp_overlay", getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
                     .getBoolean("timestamp_overlay", false));
             cfg.put("max_age_days", recMaxAge);

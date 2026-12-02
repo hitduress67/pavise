@@ -92,6 +92,14 @@ final class Setup {
      * difference between a dashcam that runs all night and one that dies in an hour.
      */
     static void maybeAskBattery(final Activity a) {
+        if (BuildFlavour.IS_PLAY) {
+            // No first-launch battery dialog in the Play flavour: Play does
+            // not allow the one-tap exemption request this dialog leads to,
+            // so asking would promise a button that cannot exist. The
+            // Settings battery row still explains the exemption and opens
+            // the system list.
+            return;
+        }
         SharedPreferences p = a.getSharedPreferences(Storage.PREFS, Context.MODE_PRIVATE);
         if (p.getBoolean("asked_battery", false) || Battery.isExempt(a)) {
             return;
