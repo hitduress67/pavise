@@ -110,4 +110,5 @@ jobs:
             screenshot-*.png
             logcat-*.txt
             pavise-*.txt
+            smoke-result.txt
           if-no-files-found: warn

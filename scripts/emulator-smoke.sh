@@ -596,10 +596,20 @@ else
     sleep 3
     adb logcat -c
     adb shell am start -W -n "$PKG/.MainActivity" --ez autostart true >/dev/null 2>&1
-    sleep 15
+    # Poll, don't sleep once: the repair sweep runs at camera-thread start,
+    # AFTER probing (up to ~32 s on a slow emulator), the EGL attach and the
+    # audio priming — a single 15 s sleep expires before the sweep has run
+    # and the check fails a repair that was about to happen. Wait up to 90 s
+    # for either an orphan .part or a recovered MP4 to appear.
+    ORPHANS=0
+    RECOVERED=0
+    for _ in $(seq 1 18); do
+      sleep 5
+      ORPHANS=$(adb shell "ls $DIR/*.part $DIR/Recovered/*.part 2>/dev/null" | wc -l | tr -d ' \r')
+      RECOVERED=$(adb shell "ls $DIR/*_recovered.mp4 2>/dev/null" | wc -l | tr -d ' \r')
+      if [ "${ORPHANS:-0}" -gt 0 ] || [ "${RECOVERED:-0}" -gt 0 ]; then break; fi
+    done
     dump_logcat killtest
-    ORPHANS=$(adb shell "ls $DIR/*.part $DIR/Recovered/*.part 2>/dev/null" | wc -l | tr -d ' \r')
-    RECOVERED=$(adb shell "ls $DIR/*_recovered.mp4 2>/dev/null" | wc -l | tr -d ' \r')
     echo "  after kill + relaunch: orphan .part files=${ORPHANS:-0}, recovered mp4s=${RECOVERED:-0}"
     if [ "${ORPHANS:-0}" -eq 0 ] && [ "${RECOVERED:-0}" -eq 0 ]; then
       echo "FAIL: the killed segment vanished entirely — no orphan .part and no recovered file"
@@ -717,9 +727,15 @@ fi
 if [ "${LISTING_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
 
+{
+  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0}"
+  echo "engines started: ${STARTED:-0}, segments closed: ${CLOSED:-0}, back segs: ${BACK_SEGS:-0}, front segs: ${FRONT_SEGS:-0}"
+  echo "segment tracks: ${TRACKS:-none logged}"
+  grep -h "timestamp overlay unavailable\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20
+} > smoke-result.txt
 if [ "$FAIL" -ne 0 ]; then
   say "diagnosis"
-  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0}"
+  cat smoke-result.txt
   grep -hE "Force finishing|ANR in|has died|Killing|crash" logcat-*.txt 2>/dev/null | head -20
   adb shell ls -laR "$DIR" 2>/dev/null | head -20
   exit 1

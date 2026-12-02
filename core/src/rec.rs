@@ -1,5 +1,6 @@
 //! Recording engine: Camera2 NDK -> MediaCodec (H.264) + AAudio/MediaCodec (AAC)
 //! -> AMediaMuxer, with time-based batch segmentation and a retention ring on disk.
+use std::collections::HashSet;
 use std::ffi::{c_void, CString};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -7,14 +8,14 @@ use std::os::fd::AsRawFd;
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use ndk_sys::*;
 
 use crate::cams;
 use crate::log;
-use crate::util::{free_bytes, lock, now_secs, stamp, sweep, stash_parts};
+use crate::util::{free_bytes, lock, now_secs, stamp, sweep, stash_parts_except};
 
 const COLOR_FORMAT_SURFACE: i32 = 0x7F00_0789; // AMEDIACODEC__COLOR_FormatSurface
 const AAC_PROFILE_LC: i32 = 2;
@@ -57,6 +58,32 @@ const RECENT_CAP: usize = 8;
 /// polling a dead device and recording nothing.
 static CAMERA_LOST: AtomicBool = AtomicBool::new(false);
 
+/// Paths of `.part` segments this process is currently writing, one per
+/// open `Seg`. `Seg::open` registers its path BEFORE creating the file
+/// and `Seg::close` (and every open-failure path) unregisters it, so the
+/// repair sweep can tell a live segment from an orphaned one without any
+/// age guess — the 6 h gate that used to do this job silently skipped
+/// every kill the user relaunched within 6 h (see `stash_parts_except`).
+static LIVE_PARTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn live_parts() -> &'static Mutex<HashSet<PathBuf>> {
+    LIVE_PARTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Drop `path` from the live-segment registry (Seg::open failure paths
+/// and Seg::close).
+fn unlive(path: &Path) {
+    if let Ok(mut live) = live_parts().lock() {
+        live.remove(path);
+    }
+}
+
+/// Serialises the stash+repair sweep at the start of `run_camera`: in
+/// `both` mode two camera threads run it, and two concurrent
+/// `repair_recovered` sweeps would both attempt the same stashed file
+/// (one repairs it, the other logs a spurious FAILED line for a file
+/// that is already gone).
+static REPAIR_SWEEP_LOCK: Mutex<()> = Mutex::new(());
 /// `std::sync::Barrier` with a timeout: a dead peer must not stall a
 /// recording. Returns true when all parties arrived, false on timeout.
 struct TimedBarrier {
@@ -255,7 +282,17 @@ pub struct Stats {
     /// Encoded frames written. Zero after a few seconds means the camera is not
     /// delivering to the encoder and the pipeline should be rebuilt at a lower size.
     pub frames: AtomicU64,
-    /// `.part` files stashed into `Recovered/` on this start, instead of deleted.
+    /// Per-camera encoded-frame counters. `frames` is shared by both
+    /// camera threads, so a probe that reads it can exit on the OTHER
+    /// camera's frames and declare a dead pipeline healthy (S23 FE
+    /// both-mode, 2026-12-01: back probe exited on front's frames, logged
+    /// "frames flowing", then never opened a segment). The probe and the
+    /// proved check must use the thread's own counter.
+    pub frames_back: AtomicU64,
+    pub frames_front: AtomicU64,
+    /// `.part` files stashed into `Recovered/` on this start, instead of deleted,
+    /// plus segments the Stage 2 repair sweep rebuilt from `Recovered/`
+    /// (those appear as `PAVISE_<stamp>_recovered.mp4` in the main folder).
     pub recovered_parts: AtomicU64,
 }
 
@@ -263,6 +300,25 @@ impl Stats {
     pub fn set_error(&self, e: impl Into<String>) {
         if let Ok(mut g) = self.error.lock() {
             *g = e.into();
+        }
+    }
+
+    /// Encoded frames produced by this camera thread only ("back"/"front").
+    pub fn frames_for(&self, tag: &str) -> u64 {
+        if tag == "back" {
+            self.frames_back.load(Ordering::Relaxed)
+        } else {
+            self.frames_front.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Count one encoded frame for the global counter and for this camera.
+    fn add_frame(&self, tag: &str) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        if tag == "back" {
+            self.frames_back.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.frames_front.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -340,6 +396,42 @@ struct Seg {
     gen: u64,
 }
 
+/// Read a codec-config buffer (`csd-0` / `csd-1`) from an `AMediaFormat`.
+/// Empty when the format has none — repair of that track fails later
+/// (kept), never `Seg::open`.
+unsafe fn fmt_csd(fmt: *mut AMediaFormat, key: &str) -> Vec<u8> {
+    if fmt.is_null() {
+        return Vec::new();
+    }
+    let ckey = match CString::new(key) {
+        Ok(k) => k,
+        Err(_) => return Vec::new(),
+    };
+    let mut data: *mut c_void = std::ptr::null_mut();
+    let mut size: usize = 0;
+    if !AMediaFormat_getBuffer(fmt, ckey.as_ptr(), &mut data, &mut size) || data.is_null() {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts(data as *const u8, size).to_vec()
+}
+
+/// Read an integer field from an `AMediaFormat`. 0 when absent.
+unsafe fn fmt_int(fmt: *mut AMediaFormat, key: &str) -> u32 {
+    if fmt.is_null() {
+        return 0;
+    }
+    let ckey = match CString::new(key) {
+        Ok(k) => k,
+        Err(_) => return 0,
+    };
+    let mut out: i32 = 0;
+    if AMediaFormat_getInt32(fmt, ckey.as_ptr(), &mut out) {
+        out.max(0) as u32
+    } else {
+        0
+    }
+}
+
 impl Seg {
     unsafe fn open(
         vfmt: *mut AMediaFormat,
@@ -352,24 +444,38 @@ impl Seg {
         // atom. A process kill mid-segment therefore leaves an obviously
         // incomplete `.part` file instead of a `.mp4` that no player can open.
         let path = dir.join(format!("PAVISE_{}_{}.mp4.part", stamp(now_secs()), tag));
-        let file = File::create(&path).ok()?;
+        // Register BEFORE the file exists: the repair sweep must never see
+        // a live segment as an orphan, not even for an instant.
+        if let Ok(mut live) = live_parts().lock() {
+            live.insert(path.clone());
+        }
+        let file = match File::create(&path) {
+            Ok(f) => f,
+            Err(_) => {
+                unlive(&path);
+                return None;
+            }
+        };
         // Sidecar index for the .part file: one 20-byte record per sample
         // (track u32, pts i64, size u32, flags u32). Written only while the
         // segment is a .part and deleted on a clean close. If the process
         // dies, the index is what lets a future repair rebuild the moov
         // atom — without it the mdat in a .part file is an unordered bag
         // of bytes. Best-effort: a segment without an index still records.
-        let idx = File::create(path.with_extension("idx"))
-            .ok()
-            .map(BufWriter::new);
+        // Stage 2: the 64-byte header + codec config (see below) are
+        // written into this file once the muxer has started, before the
+        // first record, so the sidecar stays repairable.
+        let mut idx_file = File::create(path.with_extension("idx")).ok();
         let muxer = AMediaMuxer_new(file.as_raw_fd(), OutputFormat::AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
         if muxer.is_null() {
+            unlive(&path);
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(path.with_extension("idx"));
             return None;
         }
         let v = AMediaMuxer_addTrack(muxer, vfmt);
         if v < 0 {
+            unlive(&path);
             AMediaMuxer_delete(muxer);
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(path.with_extension("idx"));
@@ -383,11 +489,41 @@ impl Seg {
             }
         }
         if AMediaMuxer_start(muxer).0 != 0 {
+            unlive(&path);
             AMediaMuxer_delete(muxer);
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(path.with_extension("idx"));
             return None;
         }
+        // Stage 2 (repair): write the .idx header + codec config before
+        // the first sample record. Empty/missing csd is allowed — repair
+        // of that track fails later (kept) — and a header write failure
+        // drops the sidecar rather than leaving a partial header behind.
+        // Seg::open never fails because of the header.
+        let mut header_ok = true;
+        if let Some(f) = idx_file.as_mut() {
+            let header = crate::repair::IdxHeader::new(
+                v as u32,
+                atrack as u32,
+                fmt_int(vfmt, "width"),
+                fmt_int(vfmt, "height"),
+                fmt_int(afmt, "sample-rate"),
+                fmt_int(afmt, "channel-count"),
+            );
+            let csd0 = fmt_csd(vfmt, "csd-0");
+            let csd1 = fmt_csd(vfmt, "csd-1");
+            let audio_csd = fmt_csd(afmt, "csd-0");
+            if crate::repair::write_idx_header(f, &header, &csd0, &csd1, &audio_csd).is_err() {
+                header_ok = false;
+            }
+        }
+        let idx = if header_ok {
+            idx_file.map(BufWriter::new)
+        } else {
+            drop(idx_file);
+            let _ = fs::remove_file(path.with_extension("idx"));
+            None
+        };
         Some(Seg {
             muxer,
             vtrack: v as usize,
@@ -411,8 +547,7 @@ impl Seg {
         let mut w = *info;
         w.presentationTimeUs = (info.presentationTimeUs - self.start_us).max(0);
         AMediaMuxer_writeSampleData(self.muxer, track, data, &w);
-        // Sidecar record, buffered — one syscall per segment, not per
-        // sample; flushed on close. pts is rebased to the segment start,
+        // Sidecar record. pts is rebased to the segment start,
         // matching the timestamps the muxer wrote.
         if let Some(idx) = self.idx.as_mut() {
             let mut rec = [0u8; 20];
@@ -421,6 +556,15 @@ impl Seg {
             rec[12..16].copy_from_slice(&(info.size as u32).to_le_bytes());
             rec[16..20].copy_from_slice(&(info.flags as u32).to_le_bytes());
             let _ = idx.write_all(&rec);
+            // Force-stop durability: a BufWriter holds up to 8 KiB
+            // (~400 records) in userspace, and a kill loses all of it —
+            // a segment killed in its first seconds would keep a
+            // header-only .idx and be unrepairable. Flushing per record
+            // costs one small write() per sample (~70/s) and makes every
+            // record durable in the kernel the moment it is written.
+            // (A process kill, unlike power loss, never loses what the
+            // kernel already has, so no fsync is needed here.)
+            let _ = idx.flush();
         }
     }
 
@@ -446,6 +590,11 @@ impl Seg {
                 }
             }
         }
+
+        // The segment is a finished `.mp4` now: it is no longer a live
+        // `.part`, so drop it from the registry. This goes after the
+        // rename above — until then the sweep must still see it as live.
+        unlive(&self.path);
 
         // 2) an impact during this segment bumped the generation: lock it. A file
         //    named `_lock.mp4` is skipped by the sweep and by the ring eviction.
@@ -869,7 +1018,8 @@ impl Recorder {
         stats.running.store(true, Ordering::Release);
 
         log::info(&format!(
-            "engine start: mode={} lens={} seg={}s retention={}min preview={} timestamp={} dual_audio={} out={}",
+            "engine start: build={} mode={} lens={} seg={}s retention={}min preview={} timestamp={} dual_audio={} out={}",
+            crate::build_stamp(),
             cfg.mode,
             cfg.lens,
             cfg.segment_seconds,
@@ -1019,7 +1169,7 @@ unsafe fn pump_video(
                 // that decides whether a candidate size/template works reads this counter,
                 // and counting only inside the write path made it declare a perfectly
                 // healthy pipeline dead: it tore down working sessions and retried for 32 s.
-                stats.frames.fetch_add(1, Ordering::Relaxed);
+                stats.add_frame(tag);
                 if seg.is_none() && allow_open {
                     // A segment needs both track formats up front; the video format
                     // arrives first, so audio is safe to attach once `afmt` is known.
@@ -1134,6 +1284,15 @@ struct Session {
     /// Callback context. Boxed so the address handed to the camera stays put; the
     /// callbacks write `ready` when the session finishes configuring.
     ctx: Box<SessionCtx>,
+    /// Contexts of sessions closed by `rebuild`. `ACameraCaptureSession_close`
+    /// is asynchronous: the camera may still deliver onClosed/onReady for a
+    /// closed session after `close()` returns, and those callbacks hold a
+    /// raw pointer to the old context. Dropping the Box in `rebuild` was a
+    /// use-after-free — it produced spurious "capture session closed
+    /// without ever delivering a frame" warnings on the S23 FE (2026-12-01)
+    /// and could read freed memory. Retired contexts stay alive as long
+    /// as this `Session` lives.
+    retired_ctxs: Vec<Box<SessionCtx>>,
 }
 
 impl Session {
@@ -1157,6 +1316,7 @@ impl Session {
                 closed: AtomicBool::new(false),
                 proved: AtomicBool::new(false),
             }),
+            retired_ctxs: Vec::new(),
         };
 
         if ACaptureSessionOutputContainer_create(&mut s.container).0 != 0 {
@@ -1262,6 +1422,36 @@ impl Session {
         false
     }
 
+    /// Wait for this session's onClosed callback (up to `ms`). Session
+    /// close is asynchronous: building a second session on the same camera
+    /// device while the first is still closing can leave the new session
+    /// repeating into nothing — the camera keeps delivering to the dead
+    /// session, and the new pipeline produces no frames for the whole run
+    /// (S23 FE both-mode back camera, 2026-12-01, after the overlay-failure
+    /// fallback rebuild). Rebuilds must wait for this before creating the
+    /// replacement session.
+    unsafe fn wait_closed(&self, ms: u64) -> bool {
+        if self.ctx.closed.load(Ordering::Acquire) {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < deadline {
+            ALooper_pollOnce(
+                20,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if self.ctx.closed.load(Ordering::Acquire) {
+                return true;
+            }
+            if CAMERA_LOST.load(Ordering::Acquire) {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Record that frames are arriving. Suppresses the "no frames" warning at close.
     fn mark_proved(&self) {
         self.ctx.proved.store(true, Ordering::Release);
@@ -1315,8 +1505,29 @@ impl Session {
         preview_win: usize,
     ) -> bool {
         self.close();
+        // Do not build the replacement until the old session reports
+        // closed: two live sessions on one device race, and the new one
+        // can end up repeating into nothing. 1 s is generous — onClosed
+        // normally arrives in milliseconds — and a timeout only warns.
+        if !self.wait_closed(1000) {
+            log::warn("capture session rebuild: previous session did not report closed within 1s — rebuilding anyway");
+        }
         match Session::build(dev, enc, preview_win, self.template) {
-            Some(ns) => {
+            Some(mut ns) => {
+                // Keep the old callback context alive (see `retired_ctxs`):
+                // the camera may still call onClosed/onReady on it after
+                // close() returns.
+                let mut retired = std::mem::take(&mut self.retired_ctxs);
+                let old_ctx = std::mem::replace(
+                    &mut self.ctx,
+                    Box::new(SessionCtx {
+                        ready: AtomicBool::new(false),
+                        closed: AtomicBool::new(false),
+                        proved: AtomicBool::new(false),
+                    }),
+                );
+                retired.push(old_ctx);
+                ns.retired_ctxs = retired;
                 *self = ns;
                 self.start_repeating() == 0
             }
@@ -1415,6 +1626,60 @@ impl PreviewReader {
 
     unsafe fn close(self) {
         AImageReader_delete(self.reader);
+    }
+}
+
+/// Stash orphaned `.part` files and repair stashed ones at the start of
+/// `run_camera`. Serialised across camera threads by REPAIR_SWEEP_LOCK:
+/// in `both` mode two camera threads run this at start, and two concurrent
+/// sweeps would both attempt the same stashed file.
+///
+/// The lock is held ONLY for the sweep itself. It used to be held for the
+/// whole recording loop — the guard was created in the same block as the
+/// loop, so whichever camera thread entered first held it for the entire
+/// run and the other blocked on `lock()` from its "audio primed" line
+/// until engine stop, never opening a segment (S23 FE + emulator,
+/// 2026-12-02; the AUDIO smoke check failed because the back clip did
+/// not exist). Keeping the sweep in its own function makes that scope
+/// bug impossible by construction: the guard drops when this returns.
+fn repair_sweep(dir: &Path, stats: &Stats) {
+    // Anything left as `.mp4.part` by a previous kill has no moov atom
+    // and is not playable as-is — but it is the only copy of the
+    // footage before the crash, so stash it in Recovered/ instead of
+    // deleting it. The sidecar .idx file (if any) goes with it; a
+    // future repair pass can rebuild the moov from the index.
+    //
+    // No age gate any more: the old 6 h cutoff also skipped every
+    // kill the user relaunched within 6 h, so the repair sweep below
+    // found nothing and `recovered_parts` stayed 0 (force-stop test,
+    // 2026-12-01). A live segment is recognised by the LIVE_PARTS
+    // registry instead — Seg::open registers before the file exists
+    // — so age 0 is safe.
+    let _sweep_guard = REPAIR_SWEEP_LOCK.lock().ok();
+    let live = live_parts().lock().map(|g| g.clone()).unwrap_or_default();
+    let stashed = stash_parts_except(dir, 0, &live);
+    if !stashed.is_empty() {
+        stats
+            .recovered_parts
+            .fetch_add(stashed.len() as u64, Ordering::Relaxed);
+        for p in &stashed {
+            log::info(&format!(
+                "recovered part stashed: {}",
+                p.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+            ));
+        }
+    }
+
+    // Stage 2 (repair): rebuild any .part stashed in Recovered/ by a
+    // previous killed run. Never deletes a file it could not save;
+    // see core/src/repair.rs. Repaired clips land in the main folder
+    // as PAVISE_<stamp>_recovered.mp4.
+    let repair_report = crate::repair::repair_recovered(dir);
+    stats
+        .recovered_parts
+        .fetch_add(repair_report.repaired as u64, Ordering::Relaxed);
+    for line in repair_report.log_lines() {
+        log::info(line);
     }
 }
 
@@ -1608,12 +1873,16 @@ unsafe fn run_camera(
         // Give the pipeline eight seconds to produce one frame. A software-rendered
         // emulator on two cores can be slow to start, and a real phone that advertises
         // a size it cannot stream would otherwise record silence indefinitely.
-        let before = stats.frames.load(Ordering::Relaxed);
+        // Per-camera counter: the global one is shared, so this thread's
+        // probe used to exit the moment the OTHER camera produced a frame
+        // and then logged "frames flowing" for a pipeline that had
+        // delivered nothing of its own.
+        let before = stats.frames_for(tag);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         let mut probe_vfmt: *mut AMediaFormat = std::ptr::null_mut();
         let mut probe_seg: Option<Seg> = None;
         while std::time::Instant::now() < deadline
-            && stats.frames.load(Ordering::Relaxed) == before
+            && stats.frames_for(tag) == before
             && !stop.load(Ordering::Acquire)
         {
             ALooper_pollOnce(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
@@ -1630,7 +1899,7 @@ unsafe fn run_camera(
                 false,
             );
         }
-        let got_frames = stats.frames.load(Ordering::Relaxed) > before;
+        let got_frames = stats.frames_for(tag) > before;
         if got_frames {
             sess.mark_proved();
         }
@@ -1667,7 +1936,7 @@ unsafe fn run_camera(
         break;
     }
 
-    let (codec, surface, mut sess, used, mut vfmt, mut seg) = match chosen {
+    let (mut codec, mut surface, mut sess, used, mut vfmt, mut seg) = match chosen {
         Some(v) => v,
         None => {
             ACameraDevice_close(dev);
@@ -1675,6 +1944,153 @@ unsafe fn run_camera(
             return Err(last_err);
         }
     };
+
+    // --- Stage 2: EGL timestamp burn-in --------------------------------
+    // When the overlay is on, the camera feeds a SurfaceTexture and the GL
+    // compositor draws each frame (plus the timestamp stamp) into the
+    // encoder's input surface. Any setup failure falls back to the direct
+    // path — a missing stamp must never mean a missing recording, and
+    // setup fallback does not set stats.error.
+    //
+    // Ordering is the whole fix (S23 FE, 2026-12-01): the probe session
+    // above built a capture session with the encoder surface as its
+    // output target and was streaming into it. A native window has
+    // exactly one producer, so eglCreateWindowSurface on that already
+    // connected window failed BAD_MATCH (0x300d) on every config, and
+    // the failed attach's setBuffersGeometry calls had already rewritten
+    // the encoder surface's format — after which the back camera in
+    // both-mode never produced another frame ("capture session closed
+    // without ever delivering a frame", only the front file saved).
+    // So: close the probe session BEFORE attaching, never touch the
+    // encoder window's geometry (see gl.rs), and on attach failure
+    // rebuild the encoder from scratch rather than trusting a surface
+    // an EGL attempt may have half-connected. The fallback is per
+    // camera: one camera's overlay failure must never kill the other
+    // camera's recording.
+    let mut compositor: Option<crate::gl::GlCompositor> = None;
+    if cfg.timestamp_overlay {
+        match crate::JAVA_VM.get() {
+            Some(vm) => match crate::gl::GlCompositor::new_with_vm(vm, used.0, used.1) {
+                Ok(mut g) => {
+                    // Disconnect the probe session from the encoder
+                    // surface before EGL tries to connect to it.
+                    sess.close();
+                    // close() is asynchronous: wait for onClosed before
+                    // EGL connects, or the window is still owned by the
+                    // camera when eglCreateWindowSurface runs — BAD_ALLOC
+                    // (0x3003) on SwiftShader, BAD_MATCH (0x300d) on some
+                    // HALs. A timeout only warns; the attach is attempted
+                    // anyway, exactly as before.
+                    if !sess.wait_closed(1000) {
+                        log::warn("timestamp overlay: probe session did not report closed within 1s — attaching anyway");
+                    }
+                    let setup = (|| -> Result<(), String> {
+                        g.start()?;
+                        g.attach_window(surface)?;
+                        if !sess.rebuild(dev, g.camera_window(), preview.current()) {
+                            return Err("capture session rebuild for overlay failed".into());
+                        }
+                        Ok(())
+                    })();
+                    match setup {
+                        Ok(()) => compositor = Some(g),
+                        Err(e) => {
+                            log::warn(&format!("timestamp overlay unavailable: {}", e));
+                            let _ = g.detach_window();
+                            g.stop();
+                            drop(g);
+                            // Rebuild the encoder from scratch: the failed
+                            // EGL attach may have left the surface
+                            // half-connected, and a poisoned surface is
+                            // exactly what froze the back camera in
+                            // both-mode. A fresh encoder + fresh direct
+                            // session costs a few hundred ms at start and
+                            // only runs on this failure path.
+                            AMediaCodec_stop(codec);
+                            AMediaCodec_delete(codec);
+                            ANativeWindow_release(surface);
+                            match open_encoder(cfg, used.0, used.1) {
+                                Ok((nc, nsurf)) => {
+                                    codec = nc;
+                                    surface = nsurf;
+                                    vfmt = std::ptr::null_mut();
+                                }
+                                Err(e2) => {
+                                    ACameraDevice_close(dev);
+                                    ACameraManager_delete(mgr);
+                                    return Err(format!(
+                                        "overlay setup failed ({e}) and encoder rebuild failed: {e2}"
+                                    ));
+                                }
+                            }
+                            if !sess.rebuild(dev, surface, preview.current()) {
+                                ACameraDevice_close(dev);
+                                ACameraManager_delete(mgr);
+                                return Err(format!(
+                                    "overlay setup failed and direct session could not be restored: {}",
+                                    e
+                                ));
+                            }
+                            log::info(&format!(
+                                "{} camera: overlay unavailable, recording direct on a rebuilt encoder",
+                                tag
+                            ));
+                            // Prove the rebuilt pipeline before trusting it:
+                            // the 8ba258cd fallback rebuilt and then recorded
+                            // nothing for the whole run (back camera, both
+                            // mode) with no warning until close. Per-camera
+                            // counter again — the global one would be
+                            // satisfied by the other camera's frames.
+                            let rb_before = stats.frames_for(tag);
+                            let rb_deadline = std::time::Instant::now()
+                                + std::time::Duration::from_secs(3);
+                            while std::time::Instant::now() < rb_deadline
+                                && stats.frames_for(tag) == rb_before
+                                && !stop.load(Ordering::Acquire)
+                            {
+                                ALooper_pollOnce(
+                                    0,
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                );
+                                pump_video(
+                                    codec,
+                                    &mut vfmt,
+                                    std::ptr::null_mut(),
+                                    &mut seg,
+                                    cfg,
+                                    dir,
+                                    tag,
+                                    stats,
+                                    ENCODE_PROBE_WAIT_US,
+                                    false,
+                                );
+                            }
+                            if stats.frames_for(tag) > rb_before {
+                                log::info(&format!(
+                                    "{} camera: rebuilt encoder frames flowing",
+                                    tag
+                                ));
+                            } else {
+                                log::warn(&format!(
+                                    "{} camera: rebuilt encoder produced no frames in 3s — recording continues direct, first segment may not open",
+                                    tag
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn(&format!("timestamp overlay unavailable: {}", e));
+                }
+            },
+            None => {
+                log::warn("timestamp overlay unavailable: no JavaVM captured");
+            }
+        }
+    }
+
     if used != (cfg.width, cfg.height) {
         stats.set_error(format!(
             "{} camera: {}x{} not supported, recording at {}x{}",
@@ -1769,23 +2185,11 @@ unsafe fn run_camera(
     }
 
     {
-        // Anything left as `.mp4.part` by a previous kill has no moov atom
-        // and is not playable as-is — but it is the only copy of the
-        // footage before the crash, so stash it in Recovered/ instead of
-        // deleting it. The sidecar .idx file (if any) goes with it; a
-        // future repair pass can rebuild the moov from the index.
-        let stashed = stash_parts(dir, 6 * 3600);
-        if !stashed.is_empty() {
-            stats
-                .recovered_parts
-                .fetch_add(stashed.len() as u64, Ordering::Relaxed);
-            for p in &stashed {
-                log::info(&format!(
-                    "recovered part stashed: {}",
-                    p.file_name().and_then(|n| n.to_str()).unwrap_or("?")
-                ));
-            }
-        }
+        // Stash + repair of orphaned `.part` files from a previous kill.
+        // The sweep lock is held only inside repair_sweep() — see its
+        // docs — so the second camera in `both` mode is never blocked
+        // here while the first one records.
+        repair_sweep(dir, stats);
 
         let recording_started = std::time::Instant::now();
         let mut stall_logged = false;
@@ -1794,13 +2198,35 @@ unsafe fn run_camera(
             // pump_video's encoder dequeue, not here.
             ALooper_pollOnce(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
 
+            // Stage 2: a mid-recording GL failure stops the render thread;
+            // surface it instead of silently losing frames. If the
+            // compositor is dead, the camera would stall against its
+            // SurfaceTexture, so rebuild the session on the direct path
+            // and keep recording unstamped.
+            let gl_err = compositor.as_ref().and_then(|g| g.take_error());
+            if let Some(e) = gl_err {
+                log::warn(&format!("timestamp overlay failed: {}", e));
+                stats.set_error(format!("timestamp overlay failed: {}", e));
+                if let Some(mut g) = compositor.take() {
+                    let _ = g.detach_window();
+                    g.stop();
+                    drop(g);
+                }
+                if !sess.rebuild(dev, surface, preview.current()) {
+                    log::warn("timestamp overlay failed: direct session rebuild failed, stopping");
+                    break;
+                }
+            }
+
             // A camera that never delivers a frame is indistinguishable from a slow
-            // one in the status JSON; say so out loud once.
-            // `seg` is None until the first encoded frame opens a segment. (The old
-            // check read the closed-segment counter, which stays 0 until the first
-            // 60 s segment closes — so it cried wolf on every healthy run at 15 s,
-            // and its "frames are not reaching the encoder" line was not evidence
-            // of anything.)
+            // one in the status JSON; say so out loud once. Per camera:
+            // seg.is_none() is this thread's own open segment. The old
+            // check read the global closed-segment counter, which stays 0
+            // until the first 60 s segment closes (so it cried wolf on
+            // every healthy run at 15 s) and which the *other* camera in
+            // both-mode increments (so it never fired for a frozen camera:
+            // S23 FE, 2026-12-01 — back camera produced nothing while
+            // front recorded fine).
             if !stall_logged
                 && recording_started.elapsed().as_secs() >= 15
                 && seg.is_none()
@@ -1824,7 +2250,13 @@ unsafe fn run_camera(
             // The preview surface appears/disappears with the Activity. Leaving a
             // dead window in the session would tear recording down, so rebuild.
             if preview.take_dirty() {
-                if !sess.rebuild(dev, surface, preview.current()) {
+                // Stage 2: while the overlay is on, the camera feeds the
+                // compositor's window, not the encoder surface directly.
+                let enc_target = compositor
+                    .as_ref()
+                    .map(|g| g.camera_window())
+                    .unwrap_or(surface);
+                if !sess.rebuild(dev, enc_target, preview.current()) {
                     stats.set_error(format!("{} camera: preview reattach failed", tag));
                 }
             }
@@ -1837,7 +2269,7 @@ unsafe fn run_camera(
                     }
                 }
             }
-            if stats.frames.load(Ordering::Relaxed) > 0 {
+            if stats.frames_for(tag) > 0 {
                 sess.mark_proved();
             }
             let afmt = enc.as_ref().map(|e| e.fmt()).unwrap_or(std::ptr::null_mut());
@@ -1865,6 +2297,13 @@ unsafe fn run_camera(
 
     // --- teardown (reverse of setup) -----------------------------------
     sess.close();
+    // Stage 2: detach the encoder surface from the GL compositor and stop
+    // the render thread before the surface is released. Dropping the
+    // compositor also releases its camera window.
+    if let Some(mut g) = compositor.take() {
+        let _ = g.detach_window();
+        g.stop();
+    }
     ANativeWindow_release(surface);
     AMediaCodec_delete(codec);
     ACameraDevice_close(dev);
