@@ -1,0 +1,21 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Pavise foreground: shield + aperture only, no tile.
+         Shield: chamfered crest, points (15.66,17.82) (92.34,17.82)
+         (92.34,66.42) (75.71,83.70) (54,92.34) (32.29,83.70) (15.66,66.42).
+         Fits the 66dp safe circle (centre 54,54, radius 33). -->
+    <path
+        android:fillColor="#E2622B"
+        android:pathData="M15.66,17.82 L92.34,17.82 L92.34,66.42 L75.71,83.70 L54,92.34 L32.29,83.70 L15.66,66.42 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#EDE8E4"
+        android:strokeWidth="3.67"
+        android:pathData="M72.9,49.14 a18.9,18.9 0 1,1 -37.8,0 a18.9,18.9 0 1,1 37.8,0" />
+    <path
+        android:fillColor="#EDE8E4"
+        android:pathData="M61.92,49.14 L57.96,56.0 L50.04,56.0 L46.08,49.14 L50.04,42.28 L57.96,42.28 Z" />
+</vector>
