@@ -584,10 +584,12 @@ FRONT_SEGS=$(cat pavise-*.txt 2>/dev/null | grep -c "segment open: .*_front.mp4"
 echo "segments opened:     back=${BACK_SEGS:-0} front=${FRONT_SEGS:-0} (mode=both expects both >= 1)"
 if [ "${BACK_SEGS:-0}" -lt 1 ]; then
   echo "FAIL: no back-camera segment opened in both-mode"
+  NOFRAME_FAIL=1
   FAIL=1
 fi
 if [ "${FRONT_SEGS:-0}" -lt 1 ]; then
   echo "FAIL: no front-camera segment opened in both-mode"
+  NOFRAME_FAIL=1
   FAIL=1
 fi
 # Scope to the recording phase: pavise-recording.txt also holds the
@@ -614,6 +616,11 @@ if [ "${AUDIO_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${TIMESTAMP_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${CLOSED:-0}" -lt 1 ]; then
   echo "FAIL: no segment was finalised — camera or encoder produced no frames"
+  # Attribute it: the run failed for zero segments, so the NOFRAME
+  # counter must say so — the old code set FAIL but left NOFRAME=0,
+  # and the summary then hid the failure mode (API 36, 2026-12-02:
+  # zero segments, all counters zero).
+  NOFRAME_FAIL=1
   FAIL=1
 fi
 # Audio is on by default, so a segment without the AAC track is a regression, not a setting.
@@ -834,7 +841,7 @@ if [ "${SOFT_PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
   echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0} NOFRAME=${NOFRAME_FAIL:-0} STRIPE=${STRIPE_FAIL:-0}"
   echo "engines started: ${STARTED:-0}, segments closed: ${CLOSED:-0}, back segs: ${BACK_SEGS:-0}, front segs: ${FRONT_SEGS:-0}"
   echo "segment tracks: ${TRACKS:-none logged}"
-  grep -h "timestamp overlay unavailable\|timestamp overlay: first bitmap received\|fresh RGBA encoder\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20
+  grep -h "timestamp overlay unavailable\|timestamp overlay: first bitmap received\|timestamp overlay stalled\|fresh RGBA encoder\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20
 } > smoke-result.txt
 if [ "$FAIL" -ne 0 ]; then
   say "diagnosis"

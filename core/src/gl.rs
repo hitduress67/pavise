@@ -1185,32 +1185,34 @@ fn attach_surface(state: &mut GlState, window: *mut ANativeWindow) -> Result<(),
             let _ = eglDestroySurface(state.display, state.window_surface);
             state.window_surface = EGL_NO_SURFACE;
         }
-        // The encoder window's format is 34 (IMPLEMENTATION_DEFINED) on
+        // Assert the RGBA geometry here, after the encoder has started —
+        // never before start (see open_encoder_rgba in rec.rs). The
+        // encoder window's format is 34 (IMPLEMENTATION_DEFINED) on
         // the S23 FE while every recordable config is visual id 1
         // (RGBA_8888): no config can match the untouched window, and
-        // trying more configs will never work. Set the format to
-        // RGBA_8888 now — valid only here, where the caller guarantees
-        // the window is disconnected from the camera (probe session
-        // closed first, see rec.rs) and EGL is its sole producer: the
-        // camera feeds a SurfaceTexture, never this window. The status
-        // and the re-read format are logged so a failure names itself.
-        // The encoder behind this window must also be fresh — one that
-        // has never consumed a YUV frame (see open_encoder_rgba in
-        // rec.rs). An encoder that latched YUV from the probe and is
+        // trying more configs will never work. Always assert, even
+        // when getFormat already reads 1: the reading can reflect a
+        // stale default while the queue's negotiated state differs, and
+        // asserting it immediately before eglCreateWindowSurface is
+        // the ordering that recorded fine on API 30 and 36 in the old
+        // flow. Setting it before start instead left the surface
+        // unswappable on the API 36 emulator (eglSwapBuffers BAD_MATCH
+        // 0x300d on every frame, zero segments — 2026-12-02). The
+        // status and the re-read format are logged so a failure names
+        // itself. The encoder behind this window must also be fresh —
+        // one that has never consumed a YUV frame (see open_encoder_rgba
+        // in rec.rs). An encoder that latched YUV from the probe and is
         // then switched to RGBA misreads the composited frames as YUV
         // (horizontal stripe corruption, S23 FE 2026-12-02).
-        let mut wfmt = ANativeWindow_getFormat(window);
-        if wfmt != 1 {
-            let r = ANativeWindow_setBuffersGeometry(window, state.width, state.height, 1);
-            let after = ANativeWindow_getFormat(window);
-            gl_log(
-                4,
-                &format!(
-                    "EGL attach: encoder window format {wfmt} -> RGBA_8888 (setBuffersGeometry status {r}, format now {after})",
-                ),
-            );
-            wfmt = after;
-        }
+        let wfmt_before = ANativeWindow_getFormat(window);
+        let r = ANativeWindow_setBuffersGeometry(window, state.width, state.height, 1);
+        let wfmt = ANativeWindow_getFormat(window);
+        gl_log(
+            4,
+            &format!(
+                "EGL attach: encoder window format {wfmt_before} -> RGBA_8888 (setBuffersGeometry status {r}, format now {wfmt})",
+            ),
+        );
         let configs = state.configs.clone();
         let total = configs.len();
         gl_log(

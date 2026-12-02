@@ -1245,7 +1245,16 @@ fn ensure_space(dir: &Path, keep: usize, tag: &str, max_age_days: u32, stats: &S
 /// 0 kB stub as the run's first file (S23 FE, 2026-12-02). Dropping the
 /// leftovers makes the first segment start clean on composited frames.
 /// Bounded and timeout-0, so it cannot stall the start.
-unsafe fn drain_encoder_output(codec: *mut AMediaCodec) -> usize {
+///
+/// The output format is recorded into `vfmt`: the format-change event
+/// is one-shot, and if the drain eats it without recording the format,
+/// pump_video never learns the format and silently drops every frame
+/// (vfmt stays null) — zero segments with no error anywhere (API 36
+/// emulator, 2026-12-02).
+unsafe fn drain_encoder_output(
+    codec: *mut AMediaCodec,
+    vfmt: &mut *mut AMediaFormat,
+) -> usize {
     let mut dropped = 0usize;
     for _ in 0..64 {
         let mut info: AMediaCodecBufferInfo = std::mem::zeroed();
@@ -1253,9 +1262,14 @@ unsafe fn drain_encoder_output(codec: *mut AMediaCodec) -> usize {
         if idx >= 0 {
             AMediaCodec_releaseOutputBuffer(codec, idx as usize, false);
             dropped += 1;
+        } else if idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED as isize {
+            *vfmt = AMediaCodec_getOutputFormat(codec);
+            if !vfmt.is_null() {
+                log::info("encoder output format ready");
+            }
+            // Keep draining: frames may already be queued behind it.
         } else {
-            // -1: queue empty. -2/-3: format change / try again later —
-            // nothing queued to drop either way.
+            // -1: queue empty. -3: try again later — nothing queued.
             break;
         }
     }
@@ -1287,6 +1301,18 @@ unsafe fn pump_video(
         if idx >= 0 {
             let idx = idx as usize;
             let is_csd = (info.flags as i32) & (AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG as i32) != 0;
+            if !is_csd && info.size > 0 && vfmt.is_null() {
+                // The output-format event is one-shot: a drain or an
+                // earlier phase may have consumed it, and then every
+                // frame is dropped silently for the whole run (API 36
+                // emulator, 2026-12-02: zero segments, no error). The
+                // codec has produced a frame, so the format exists —
+                // fetch it on demand instead of dropping the frame.
+                *vfmt = AMediaCodec_getOutputFormat(codec);
+                if !vfmt.is_null() {
+                    log::info("encoder output format ready (fetched on first frame)");
+                }
+            }
             if !is_csd && info.size > 0 && !vfmt.is_null() {
                 if !saw_frame {
                     saw_frame = true;
@@ -2410,7 +2436,7 @@ unsafe fn run_camera(
     // frames). Drop the leftovers before the recording loop opens the
     // first segment on one — see drain_encoder_output.
     if compositor.is_some() {
-        let dropped = drain_encoder_output(codec);
+        let dropped = drain_encoder_output(codec, &mut vfmt);
         if dropped > 0 {
             log::info(&format!(
                 "timestamp overlay: dropped {} pre-switch encoder frame(s) so the first segment starts on composited timestamps",
@@ -2531,6 +2557,7 @@ unsafe fn run_camera(
 
         let recording_started = std::time::Instant::now();
         let mut stall_logged = false;
+        let mut stall_fallback_done = false;
         while !stop.load(Ordering::Acquire) {
             // Non-blocking: drain any pending camera callbacks. The sleeping happens in
             // pump_video's encoder dequeue, not here.
@@ -2554,6 +2581,47 @@ unsafe fn run_camera(
                     log::warn("timestamp overlay failed: direct session rebuild failed, stopping");
                     break;
                 }
+            }
+
+            // Stall safety net: a compositor path that produces no
+            // segment is a dead recording, whatever the cause — a
+            // session that configures minutes late, an unswappable
+            // EGL surface, a swallowed format event (API 36 emulator,
+            // 2026-12-02: zero segments on both cameras while the
+            // probe path worked). Fall back to the direct path after
+            // 8 s without a segment instead of recording nothing:
+            // valid video without a stamp beats no video. Fires once;
+            // the GL-error path above already clears `compositor`, so
+            // the two cannot double-fire. The direct rebuild reuses
+            // the fresh encoder's surface, whose first buffers are
+            // then the camera's own frames.
+            if compositor.is_some()
+                && !stall_fallback_done
+                && seg.is_none()
+                && recording_started.elapsed().as_secs() >= 8
+            {
+                stall_fallback_done = true;
+                log::warn(&format!(
+                    "{} camera: timestamp overlay stalled: no segment after 8s — falling back to direct recording",
+                    tag
+                ));
+                stats.set_error(format!(
+                    "{} camera: timestamp overlay stalled, recording direct without a stamp",
+                    tag
+                ));
+                if let Some(mut g) = compositor.take() {
+                    let _ = g.detach_window();
+                    g.stop();
+                    drop(g);
+                }
+                if !sess.rebuild(dev, surface, preview.current()) {
+                    log::warn("timestamp overlay stalled: direct session rebuild failed, stopping");
+                    break;
+                }
+                log::info(&format!(
+                    "{} camera: overlay stalled, recording direct on a rebuilt encoder",
+                    tag
+                ));
             }
 
             // A camera that never delivers a frame is indistinguishable from a slow
@@ -2719,9 +2787,13 @@ unsafe fn open_encoder(
 /// corruption on the S23 FE (2026-12-02), no camera image, no stamp.
 /// A fresh encoder that has never seen a YUV buffer records valid
 /// RGBA-composited frames (the arrangement screen recording uses).
-/// The format is set after createInputSurface and before start, so the
-/// codec configures its converter for RGBA. Any failure here is a plain
-/// Err — the caller falls back to the direct path.
+/// The RGBA geometry is NOT set here: it is asserted by attach_surface
+/// after the encoder starts (see gl.rs). Setting it before start left
+/// the EGL window surface unswappable on the API 36 emulator
+/// (eglSwapBuffers BAD_MATCH 0x300d on every frame, zero segments —
+/// 2026-12-02), while asserting it after start is the ordering that
+/// recorded fine on API 30 and 36 in the old flow. Any failure here is
+/// a plain Err — the caller falls back to the direct path.
 unsafe fn open_encoder_rgba(
     cfg: &Cfg,
     w: i32,
@@ -2758,16 +2830,14 @@ unsafe fn open_encoder_rgba(
         AMediaCodec_delete(codec);
         return Err("encoder configure failed".into());
     }
-    // RGBA before the first frame: the codec configures its input
-    // converter for the queue's format at start. Setting it after the
-    // probe has already fed YUV through this surface is too late.
-    // 1 = RGBA_8888, the format EGL's recordable configs use.
-    let r = ANativeWindow_setBuffersGeometry(surface, w, h, 1);
-    if r != 0 {
-        ANativeWindow_release(surface);
-        AMediaCodec_delete(codec);
-        return Err(format!("encoder surface RGBA geometry failed (status {r})"));
-    }
+    // No setBuffersGeometry here: the RGBA geometry is asserted by
+    // attach_surface AFTER the encoder starts (see gl.rs). Setting it
+    // before start left the EGL window surface unswappable on the API 36
+    // emulator (eglSwapBuffers BAD_MATCH 0x300d on every frame, zero
+    // segments — 2026-12-02), while asserting it after start is the
+    // ordering that recorded fine on API 30 and 36 in the old flow.
+    // The fresh encoder still never sees a YUV buffer: its first
+    // buffers are the compositor's RGBA frames.
     if AMediaCodec_start(codec).0 != 0 {
         if !surface.is_null() {
             ANativeWindow_release(surface);
