@@ -24,11 +24,11 @@ public final class IconSwitcher {
     public static final String KEY = "icon_variant";
 
     /** User-facing names. Index order must match ALIASES. */
-    public static final String[] LABELS = {"Classic", "Outline", "Outline tile"};
+    public static final String[] LABELS = {"Shield", "Outline", "OLED"};
     public static final String HINT =
-            "Classic is the filled shield on a tile. Outline is transparent line art with "
-                    + "dark strokes for light wallpapers; Outline tile is the same art in "
-                    + "white on a dark tile, which stays legible on any wallpaper.";
+            "Shield is the solid rust shield on a tile. Outline is the simplified line art on "
+                    + "black. OLED is the solid shield on pure black, for OLED screens and dark "
+                    + "wallpapers. All three are the same shield, drawn by scripts/make_icons.py.";
     public static final int DEFAULT = 2; // Line dark, matching dark-mode default icons
 
     private static final String[] ALIASES = {".IconClassic", ".IconArctic", ".IconArcticDark"};

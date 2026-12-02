@@ -335,6 +335,88 @@ if [ "${COUNT:-0}" -ge 1 ] && [ "${SIZE:-0}" -lt 20 ]; then
   FAIL=1
 fi
 
+say "kill test: a segment killed mid-write must survive"
+# John's S23 FE: force-stop mid-clip and the footage disappeared — no
+# recovered file, recovered_parts 0. On main the orphan is only stashed
+# (age-gated 6 h) and never repaired, so the unconditional requirement here
+# is survival: the killed segment must still exist somewhere (a .part orphan
+# in the folder or in Recovered/, or a recovered MP4). When the build
+# contains the moov rebuilder, the recovered MP4 itself is required and
+# must be playable — that is the check that would have caught the device
+# failure.
+adb shell am force-stop "$PKG" >/dev/null 2>&1
+adb logcat -c
+adb shell am start -W -n "$PKG/.MainActivity" --ez autostart true >/dev/null 2>&1
+KILL_STARTED=0
+for _ in $(seq 1 12); do
+  sleep 2
+  if adb logcat -d -s Pavise:V 2>/dev/null | grep -q "engine start.*preview=false"; then KILL_STARTED=1; break; fi
+done
+if [ "$KILL_STARTED" != "1" ]; then
+  echo "FAIL: could not restart recording for the kill test"
+  KILL_FAIL=1
+else
+  sleep 20
+  adb root >/dev/null 2>&1 && sleep 2
+  PARTS_BEFORE=$(adb shell "ls $DIR/*.part 2>/dev/null" | wc -l | tr -d ' \r')
+  echo "  live .part files before the kill: ${PARTS_BEFORE:-0}"
+  if [ "${PARTS_BEFORE:-0}" -lt 1 ]; then
+    echo "FAIL: no live .part segment to kill (recording did not reach the encoder)"
+    KILL_FAIL=1
+  else
+    adb shell am force-stop "$PKG" >/dev/null 2>&1
+    sleep 3
+    adb logcat -c
+    adb shell am start -W -n "$PKG/.MainActivity" --ez autostart true >/dev/null 2>&1
+    # Poll, don't sleep once: the repair sweep runs at camera-thread start,
+    # AFTER probing (up to ~32 s on a slow emulator), the EGL attach and the
+    # audio priming — a single 15 s sleep expires before the sweep has run
+    # and the check fails a repair that was about to happen. Wait up to 90 s
+    # for either an orphan .part or a recovered MP4 to appear.
+    ORPHANS=0
+    RECOVERED=0
+    for _ in $(seq 1 18); do
+      sleep 5
+      ORPHANS=$(adb shell "ls $DIR/*.part $DIR/Recovered/*.part 2>/dev/null" | wc -l | tr -d ' \r')
+      RECOVERED=$(adb shell "ls $DIR/*_recovered.mp4 2>/dev/null" | wc -l | tr -d ' \r')
+      if [ "${ORPHANS:-0}" -gt 0 ] || [ "${RECOVERED:-0}" -gt 0 ]; then break; fi
+    done
+    dump_logcat killtest
+    echo "  after kill + relaunch: orphan .part files=${ORPHANS:-0}, recovered mp4s=${RECOVERED:-0}"
+    if [ "${ORPHANS:-0}" -eq 0 ] && [ "${RECOVERED:-0}" -eq 0 ]; then
+      echo "FAIL: the killed segment vanished entirely — no orphan .part and no recovered file"
+      KILL_FAIL=1
+    fi
+    if so_has "repaired "; then
+      if [ "${RECOVERED:-0}" -lt 1 ]; then
+        echo "FAIL: moov rebuilder is in this build but no *_recovered.mp4 appeared after the kill"
+        KILL_FAIL=1
+      else
+        pull_clip "*_recovered.mp4" clip-recovered.mp4
+        if [ -s clip-recovered.mp4 ] && command -v ffprobe >/dev/null 2>&1; then
+          REC_STREAMS=$(ffprobe -v error -show_entries stream=codec_type -of csv=p=0 clip-recovered.mp4 2>/dev/null | tr '\n' '+' || true)
+          echo "  recovered clip streams: ${REC_STREAMS:-unknown}"
+          if ! printf '%s' "$REC_STREAMS" | grep -q "video"; then
+            echo "FAIL: recovered MP4 has no video stream — the repair produced an unplayable file"
+            KILL_FAIL=1
+          fi
+        else
+          echo "FAIL: recovered MP4 could not be pulled for a playability check"
+          KILL_FAIL=1
+        fi
+      fi
+      if ! grep -q "recovered part stashed\|repaired " pavise-killtest.txt 2>/dev/null; then
+        echo "FAIL: rebuilder build but the sweep logged neither a stash nor a repair"
+        KILL_FAIL=1
+      fi
+    fi
+  fi
+fi
+if [ "${KILL_FAIL:-0}" = "1" ]; then FAIL=1; fi
+tap_label "Stop recording" "closed PAVISE_" || adb shell am force-stop "$PKG" >/dev/null 2>&1 || true
+sleep 3
+dump_logcat after-killtest
+
 say "the recordings list must show frames and offer delete"
 adb shell am force-stop "$PKG" >/dev/null 2>&1
 adb shell am start -W -n "$PKG/.RecordingsActivity" >/dev/null 2>&1
@@ -412,8 +494,20 @@ else
   FAIL=1
 fi
 
+# The recordings-list and About sections run after the assertions block above,
+# so their failures are folded in here, at the end, where they can actually fire.
+if [ "${LISTING_FAIL:-0}" = "1" ]; then FAIL=1; fi
+if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
+
+{
+  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0}"
+  echo "engines started: ${STARTED:-0}, segments closed: ${CLOSED:-0}, back segs: ${BACK_SEGS:-0}, front segs: ${FRONT_SEGS:-0}"
+  echo "segment tracks: ${TRACKS:-none logged}"
+  grep -h "timestamp overlay unavailable\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20
+} > smoke-result.txt
 if [ "$FAIL" -ne 0 ]; then
   say "diagnosis"
+  cat smoke-result.txt
   grep -hE "Force finishing|ANR in|has died|Killing|crash" logcat-*.txt 2>/dev/null | head -20
   adb shell ls -laR "$DIR" 2>/dev/null | head -20
   exit 1

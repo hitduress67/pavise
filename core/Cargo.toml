@@ -24,7 +24,7 @@ serde_json = "1"
 # host-side `cargo test` of the platform-independent helpers.
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-ndk-sys = "0.6"
+ndk-sys = { version = "0.6", features = ["media", "nativewindow"] }
 libc = "0.2"
 
 [profile.release]
