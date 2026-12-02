@@ -594,6 +594,9 @@ struct GlState {
     /// new one (~once a second).
     overlay: Option<overlay::OverlayBitmap>,
     overlay_dirty: bool,
+    /// Logged once when the first stamp bitmap arrives from Java, so the
+    /// log can prove the Java-to-Rust handoff happened.
+    overlay_first_logged: bool,
     last_ts: i64,
     swap_failures: u32,
 }
@@ -1039,6 +1042,7 @@ impl GlCompositor {
                     height,
                     overlay: None,
                     overlay_dirty: false,
+                    overlay_first_logged: false,
                     last_ts: -1,
                     swap_failures: 0,
                 },
@@ -1171,6 +1175,11 @@ fn render_thread_main(
 }
 
 fn attach_surface(state: &mut GlState, window: *mut ANativeWindow) -> Result<(), String> {
+    // Serialise window-surface creation across the camera threads, like
+    // setup: two concurrent eglCreateWindowSurface calls raced into
+    // BAD_ALLOC on the second camera (API 36 emulator relaunch,
+    // 2026-12-02). The guard lives for the whole attach.
+    let _attach_guard = EGL_SETUP_LOCK.lock().ok();
     unsafe {
         if state.window_surface != EGL_NO_SURFACE {
             let _ = eglDestroySurface(state.display, state.window_surface);
@@ -1185,6 +1194,11 @@ fn attach_surface(state: &mut GlState, window: *mut ANativeWindow) -> Result<(),
         // closed first, see rec.rs) and EGL is its sole producer: the
         // camera feeds a SurfaceTexture, never this window. The status
         // and the re-read format are logged so a failure names itself.
+        // The encoder behind this window must also be fresh — one that
+        // has never consumed a YUV frame (see open_encoder_rgba in
+        // rec.rs). An encoder that latched YUV from the probe and is
+        // then switched to RGBA misreads the composited frames as YUV
+        // (horizontal stripe corruption, S23 FE 2026-12-02).
         let mut wfmt = ANativeWindow_getFormat(window);
         if wfmt != 1 {
             let r = ANativeWindow_setBuffersGeometry(window, state.width, state.height, 1);
@@ -1306,6 +1320,16 @@ fn pump_frame(env: &mut JNIEnv, state: &mut GlState) -> Result<(), String> {
 
     // 2. Pick up a fresh stamp if Java rendered one.
     if let Some(bm) = overlay::take() {
+        if !state.overlay_first_logged {
+            state.overlay_first_logged = true;
+            gl_log(
+                4,
+                &format!(
+                    "timestamp overlay: first bitmap received ({}x{})",
+                    bm.width, bm.height
+                ),
+            );
+        }
         state.overlay = Some(bm);
         state.overlay_dirty = true;
     }

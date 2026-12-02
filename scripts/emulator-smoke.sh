@@ -429,6 +429,45 @@ if [ -s clip-back.mp4 ] && command -v ffmpeg >/dev/null 2>&1; then
     | grep -o "YAVG=[0-9.]*" | tr '\n' ' ' || true)
   echo "clip brightness:     ${LUMA:-unknown}"
 fi
+if [ -s clip-back.mp4 ] && command -v ffmpeg >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  # The S23 FE compositor bug (2026-12-02): the encoder misread RGBA as
+  # YUV, so every frame was horizontal stripes — flat along each row,
+  # varying down the rows — with no camera image and no stamp. A flat
+  # test pattern is not stripes (both variances ~0); a real scene varies
+  # across columns too. Fail only on the stripe signature.
+  ffmpeg -v error -ss 2 -i clip-back.mp4 -frames:v 1 \
+    -vf "scale=320:180,format=gray" -f rawvideo -y /tmp/stripe.raw 2>/dev/null || true
+  STRIPE=$(python3 - <<'PYEOF3'
+import statistics
+import sys
+try:
+    d = open("/tmp/stripe.raw", "rb").read()
+except OSError:
+    print("no-frame"); sys.exit(0)
+if len(d) != 320 * 180:
+    print("no-frame"); sys.exit(0)
+rows = [[d[y * 320 + x] for x in range(320)] for y in range(180)]
+cols = [[d[y * 320 + x] for y in range(180)] for x in range(320)]
+rowmean = [sum(r) / len(r) for r in rows]
+colmean = [sum(c) / len(c) for c in cols]
+print(f"colstd={statistics.pstdev(colmean):.2f} rowstd={statistics.pstdev(rowmean):.2f}")
+PYEOF3
+)
+  echo "  frame content: ${STRIPE:-unknown}"
+  COLSTD=$(printf '%s' "$STRIPE" | sed -n 's/.*colstd=\([0-9.]*\).*/\1/p')
+  ROWSTD=$(printf '%s' "$STRIPE" | sed -n 's/.*rowstd=\([0-9.]*\).*/\1/p')
+  if [ -z "${COLSTD:-}" ] || [ "$STRIPE" = "no-frame" ]; then
+    echo "  WARN: could not extract a frame for the stripe check — not a pass"
+  elif awk "BEGIN{exit !($COLSTD < 2.0 && $ROWSTD > 8.0)}"; then
+    echo "FAIL: recorded frames are horizontal stripes, not a camera image (colstd=$COLSTD rowstd=$ROWSTD)"
+    STRIPE_FAIL=1
+    FAIL=1
+  else
+    echo "PASS: recorded frames have real horizontal structure (colstd=$COLSTD rowstd=$ROWSTD)"
+  fi
+else
+  echo "  stripe check skipped (no back clip / ffmpeg / python3) — not a pass"
+fi
 
 say "timestamp: is the stamp actually burned into the frames?"
 # The stamp is white text on a dark pill, bottom-left, redrawn once a second.
@@ -551,9 +590,17 @@ if [ "${FRONT_SEGS:-0}" -lt 1 ]; then
   echo "FAIL: no front-camera segment opened in both-mode"
   FAIL=1
 fi
-if grep -q "capture session closed without ever delivering a frame" pavise-*.txt 2>/dev/null; then
+# Scope to the recording phase: pavise-recording.txt also holds the
+# preview-only engine, whose session can close without a frame when the
+# engine is stopped mid-rebuild (a teardown race, not a recording
+# failure). Only a zero-frame close after the recording engine started
+# fails the run — and it is counted, so the summary file shows it
+# (the old direct FAIL left all counters at zero).
+awk '/engine start.*preview=false/{f=1} f' pavise-recording.txt > /tmp/pavise-rec-phase.txt 2>/dev/null || true
+if grep -q "capture session closed without ever delivering a frame" /tmp/pavise-rec-phase.txt 2>/dev/null; then
   echo "FAIL: a camera session closed without ever delivering a frame"
-  grep -h "capture session closed without ever delivering a frame" pavise-*.txt | tail -2
+  grep -h "capture session closed without ever delivering a frame" /tmp/pavise-rec-phase.txt | tail -2
+  NOFRAME_FAIL=1
   FAIL=1
 fi
 BACK_FILES=$(adb shell "ls $DIR/*_back.mp4 2>/dev/null" | wc -l | tr -d ' \r')
@@ -784,10 +831,10 @@ if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${SOFT_PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
 
 {
-  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0}"
+  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0} NOFRAME=${NOFRAME_FAIL:-0} STRIPE=${STRIPE_FAIL:-0}"
   echo "engines started: ${STARTED:-0}, segments closed: ${CLOSED:-0}, back segs: ${BACK_SEGS:-0}, front segs: ${FRONT_SEGS:-0}"
   echo "segment tracks: ${TRACKS:-none logged}"
-  grep -h "timestamp overlay unavailable\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20
+  grep -h "timestamp overlay unavailable\|timestamp overlay: first bitmap received\|fresh RGBA encoder\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20
 } > smoke-result.txt
 if [ "$FAIL" -ne 0 ]; then
   say "diagnosis"

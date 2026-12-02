@@ -749,13 +749,17 @@ public class MainActivity extends Activity {
     }
 
     private void releaseSoftPreview() {
-        if (softPreview != null) {
-            try {
-                softPreview.release();
-            } catch (Throwable ignored) {
-            }
-            softPreview = null;
+        if (softPreview == null) {
+            // Nothing to release — and no detach: detaching an already
+            // empty slot marked the recording session dirty and rebuilt
+            // it once a second (S23 FE, 2026-12-02).
+            return;
         }
+        try {
+            softPreview.release();
+        } catch (Throwable ignored) {
+        }
+        softPreview = null;
         lastSoftBitmap = null;
         // The reader's surface was attached to PreviewCtl when the soft
         // preview started; closing the reader does not detach it. A dead
@@ -763,8 +767,10 @@ public class MainActivity extends Activity {
         // createCaptureSession fail for that camera (S23 FE, 2026-12-02:
         // back camera rejected x6 after the PR #10 preview fix stopped
         // the TextureView listener overwriting it with a live surface).
-        // Detach here so the slot is empty when recording starts — the
-        // native side rebuilds encoder-only if a session still fails.
+        // Detach here — the reader is really gone — so the next session
+        // is built without it. While the reader is alive its surface
+        // stays attached, so the recording session feeds the on-screen
+        // preview while recording.
         try {
             int slot = "front".equals(prefs.getString("mode", "back")) ? 1 : 0;
             attachPreview(slot, null);
@@ -774,11 +780,20 @@ public class MainActivity extends Activity {
 
     private void stopPreviewEngine() {
         if (!previewOn) {
-            releaseSoftPreview();
+            // Nothing running. Do NOT touch the preview surface here: the
+            // 1 s UI tick calls this while recording, and detaching the
+            // slot marked the recording session dirty and rebuilt it once
+            // a second (back camera ~10 fps, bursts with 1.2 s gaps, and
+            // the preview frozen on one frame — S23 FE, 2026-12-02).
             return;
         }
         previewOn = false;
-        releaseSoftPreview();
+        // Stop the native preview engine so the recorder can open the
+        // cameras. The SoftPreview reader is deliberately left in place:
+        // its surface stays attached in PreviewCtl, so the recording
+        // session feeds the on-screen preview while recording instead of
+        // freezing it. It is released when a new soft preview starts or
+        // the Activity is destroyed.
         // Joining the engine's threads can take as long as closing the camera does. On the
         // UI thread that is an input-dispatch timeout waiting to happen, so hand it off.
         final Thread t = new Thread(() -> {
@@ -1185,6 +1200,7 @@ public class MainActivity extends Activity {
             }
             inProcess = false;
         }
+        releaseSoftPreview();
         attachPreview(0, null);
         attachPreview(1, null);
         super.onDestroy();

@@ -1401,11 +1401,22 @@ impl PreviewCtl {
     /// `None` detaches (the Activity's SurfaceView is going away).
     pub fn swap(&self, win: Option<usize>) -> Option<usize> {
         let mut old = None;
+        let mut changed = false;
         if let Ok(mut g) = self.win.lock() {
             old = *g;
+            changed = *g != win;
             *g = win;
         }
-        self.dirty.store(true, Ordering::Release);
+        // Only a real change rebuilds the session. The Activity calls
+        // attachPreview(slot, null) on every 1 s UI tick while recording,
+        // and an unconditional dirty flag rebuilt the capture session
+        // once a second — the back camera delivered frames only in the
+        // gaps between rebuilds (~10 fps, bursts with 1.2 s gaps, and
+        // the preview frozen on one frame — S23 FE, 2026-12-02). A
+        // no-op swap must never cost a rebuild.
+        if changed {
+            self.dirty.store(true, Ordering::Release);
+        }
         old
     }
 
@@ -2022,6 +2033,13 @@ unsafe fn run_camera(
                     }
                 }
                 if preview.take_dirty() {
+                    // A dirty flag racing the engine stop must not buy a
+                    // rebuild: the fresh session closes immediately and
+                    // logs "closed without ever delivering a frame"
+                    // (API 36 emulator, 2026-12-02).
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     if !sess.rebuild(dev, reader_win, preview.current()) {
                         break;
                     }
@@ -2219,19 +2237,75 @@ unsafe fn run_camera(
                     // EGL connects, or the window is still owned by the
                     // camera when eglCreateWindowSurface runs — BAD_ALLOC
                     // (0x3003) on SwiftShader, BAD_MATCH (0x300d) on some
-                    // HALs. A timeout only warns; the attach is attempted
-                    // anyway, exactly as before.
+                    // HALs.
                     if !sess.wait_closed(1000) {
                         log::warn("timestamp overlay: probe session did not report closed within 1s — attaching anyway");
                     }
-                    let setup = (|| -> Result<(), String> {
-                        g.start()?;
-                        g.attach_window(surface)?;
-                        if !sess.rebuild(dev, g.camera_window(), preview.current()) {
-                            return Err("capture session rebuild for overlay failed".into());
+                    // Fresh encoder for the compositor phase. The probe
+                    // encoder carried the camera's YUV frames; forcing
+                    // its surface to RGBA for EGL afterwards makes the
+                    // encoder misread RGBA as YUV (horizontal stripe
+                    // corruption, no camera image, no stamp — S23 FE,
+                    // 2026-12-02). The fresh encoder's first buffers
+                    // are the compositor's RGBA frames, so the codec
+                    // converts them correctly. The probe encoder is
+                    // discarded here; the recording loop opens the first
+                    // segment on composited frames only.
+                    let mut fresh_ok = true;
+                    match open_encoder_rgba(cfg, used.0, used.1) {
+                        Ok((nc, nsurf)) => {
+                            AMediaCodec_stop(codec);
+                            AMediaCodec_delete(codec);
+                            ANativeWindow_release(surface);
+                            codec = nc;
+                            surface = nsurf;
+                            // The output format belongs to the dead codec;
+                            // the fresh one reports its own.
+                            vfmt = std::ptr::null_mut();
                         }
-                        Ok(())
-                    })();
+                        Err(e) => {
+                            log::warn(&format!(
+                                "timestamp overlay unavailable: fresh RGBA encoder failed: {e}"
+                            ));
+                            fresh_ok = false;
+                        }
+                    }
+                    let setup = if fresh_ok {
+                        (|| -> Result<(), String> {
+                            g.start()?;
+                            // The window may still be closing when the
+                            // first attach runs (BAD_ALLOC on a loaded
+                            // emulator, 2026-12-02) — retry instead of
+                            // losing the overlay for the whole run.
+                            let mut last_err = String::new();
+                            for attempt in 1..=3 {
+                                match g.attach_window(surface) {
+                                    Ok(()) => {
+                                        last_err.clear();
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        last_err = e;
+                                        log::warn(&format!(
+                                            "timestamp overlay: attach attempt {attempt}/3 failed: {last_err}"
+                                        ));
+                                        std::thread::sleep(
+                                            std::time::Duration::from_millis(300),
+                                        );
+                                    }
+                                }
+                            }
+                            if !last_err.is_empty() {
+                                return Err(last_err);
+                            }
+                            if !sess.rebuild(dev, g.camera_window(), preview.current()) {
+                                return Err("capture session rebuild for overlay failed".into());
+                            }
+                            Ok(())
+                        })()
+                    } else {
+                        Err("fresh RGBA encoder failed".into())
+                    };
                     match setup {
                         Ok(()) => compositor = Some(g),
                         Err(e) => {
@@ -2514,6 +2588,13 @@ unsafe fn run_camera(
             // The preview surface appears/disappears with the Activity. Leaving a
             // dead window in the session would tear recording down, so rebuild.
             if preview.take_dirty() {
+                // A dirty flag racing the engine stop must not buy a
+                // rebuild: the fresh session closes immediately and logs
+                // "closed without ever delivering a frame" (API 36
+                // emulator, 2026-12-02).
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 // Stage 2: while the overlay is on, the camera feeds the
                 // compositor's window, not the encoder surface directly.
                 let enc_target = compositor
@@ -2619,6 +2700,73 @@ unsafe fn open_encoder(
     if bad {
         AMediaCodec_delete(codec);
         return Err("encoder configure failed".into());
+    }
+    if AMediaCodec_start(codec).0 != 0 {
+        if !surface.is_null() {
+            ANativeWindow_release(surface);
+        }
+        AMediaCodec_delete(codec);
+        return Err("encoder start failed".into());
+    }
+    Ok((codec, surface))
+}
+
+/// Configure a surface-input H.264 encoder whose input surface is RGBA
+/// from the first frame. Used only for the compositor phase: the encoder
+/// latches its input format from the first buffers it consumes, so a
+/// surface that carried the camera's YUV probe frames and is then forced
+/// to RGBA for EGL is misread as YUV afterwards — horizontal stripe
+/// corruption on the S23 FE (2026-12-02), no camera image, no stamp.
+/// A fresh encoder that has never seen a YUV buffer records valid
+/// RGBA-composited frames (the arrangement screen recording uses).
+/// The format is set after createInputSurface and before start, so the
+/// codec configures its converter for RGBA. Any failure here is a plain
+/// Err — the caller falls back to the direct path.
+unsafe fn open_encoder_rgba(
+    cfg: &Cfg,
+    w: i32,
+    h: i32,
+) -> Result<(*mut AMediaCodec, *mut ANativeWindow), String> {
+    let mime = CString::new("video/avc").map_err(|_| "bad mime".to_string())?;
+    let fmt = AMediaFormat_new();
+    AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime.as_ptr());
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, w);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, h);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_BIT_RATE, cfg.bitrate);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, cfg.fps);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 1);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FORMAT_SURFACE);
+
+    let codec = AMediaCodec_createEncoderByType(mime.as_ptr());
+    if codec.is_null() {
+        AMediaFormat_delete(fmt);
+        return Err("no H.264 encoder".into());
+    }
+    let mut surface: *mut ANativeWindow = std::ptr::null_mut();
+    let bad = AMediaCodec_configure(
+        codec,
+        fmt,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        AMEDIACODEC_CONFIGURE_FLAG_ENCODE as u32,
+    )
+    .0 != 0
+        || AMediaCodec_createInputSurface(codec, &mut surface).0 != 0
+        || surface.is_null();
+    AMediaFormat_delete(fmt);
+    if bad {
+        AMediaCodec_delete(codec);
+        return Err("encoder configure failed".into());
+    }
+    // RGBA before the first frame: the codec configures its input
+    // converter for the queue's format at start. Setting it after the
+    // probe has already fed YUV through this surface is too late.
+    // 1 = RGBA_8888, the format EGL's recordable configs use.
+    let r = ANativeWindow_setBuffersGeometry(surface, w, h, 1);
+    if r != 0 {
+        ANativeWindow_release(surface);
+        AMediaCodec_delete(codec);
+        return Err(format!("encoder surface RGBA geometry failed (status {r})"));
     }
     if AMediaCodec_start(codec).0 != 0 {
         if !surface.is_null() {
