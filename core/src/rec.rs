@@ -1629,6 +1629,60 @@ impl PreviewReader {
     }
 }
 
+/// Stash orphaned `.part` files and repair stashed ones at the start of
+/// `run_camera`. Serialised across camera threads by REPAIR_SWEEP_LOCK:
+/// in `both` mode two camera threads run this at start, and two concurrent
+/// sweeps would both attempt the same stashed file.
+///
+/// The lock is held ONLY for the sweep itself. It used to be held for the
+/// whole recording loop — the guard was created in the same block as the
+/// loop, so whichever camera thread entered first held it for the entire
+/// run and the other blocked on `lock()` from its "audio primed" line
+/// until engine stop, never opening a segment (S23 FE + emulator,
+/// 2026-12-02; the AUDIO smoke check failed because the back clip did
+/// not exist). Keeping the sweep in its own function makes that scope
+/// bug impossible by construction: the guard drops when this returns.
+fn repair_sweep(dir: &Path, stats: &Stats) {
+    // Anything left as `.mp4.part` by a previous kill has no moov atom
+    // and is not playable as-is — but it is the only copy of the
+    // footage before the crash, so stash it in Recovered/ instead of
+    // deleting it. The sidecar .idx file (if any) goes with it; a
+    // future repair pass can rebuild the moov from the index.
+    //
+    // No age gate any more: the old 6 h cutoff also skipped every
+    // kill the user relaunched within 6 h, so the repair sweep below
+    // found nothing and `recovered_parts` stayed 0 (force-stop test,
+    // 2026-12-01). A live segment is recognised by the LIVE_PARTS
+    // registry instead — Seg::open registers before the file exists
+    // — so age 0 is safe.
+    let _sweep_guard = REPAIR_SWEEP_LOCK.lock().ok();
+    let live = live_parts().lock().map(|g| g.clone()).unwrap_or_default();
+    let stashed = stash_parts_except(dir, 0, &live);
+    if !stashed.is_empty() {
+        stats
+            .recovered_parts
+            .fetch_add(stashed.len() as u64, Ordering::Relaxed);
+        for p in &stashed {
+            log::info(&format!(
+                "recovered part stashed: {}",
+                p.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+            ));
+        }
+    }
+
+    // Stage 2 (repair): rebuild any .part stashed in Recovered/ by a
+    // previous killed run. Never deletes a file it could not save;
+    // see core/src/repair.rs. Repaired clips land in the main folder
+    // as PAVISE_<stamp>_recovered.mp4.
+    let repair_report = crate::repair::repair_recovered(dir);
+    stats
+        .recovered_parts
+        .fetch_add(repair_report.repaired as u64, Ordering::Relaxed);
+    for line in repair_report.log_lines() {
+        log::info(line);
+    }
+}
+
 unsafe fn run_camera(
     cfg: &Cfg,
     cam_id: &str,
@@ -1921,6 +1975,15 @@ unsafe fn run_camera(
                     // Disconnect the probe session from the encoder
                     // surface before EGL tries to connect to it.
                     sess.close();
+                    // close() is asynchronous: wait for onClosed before
+                    // EGL connects, or the window is still owned by the
+                    // camera when eglCreateWindowSurface runs — BAD_ALLOC
+                    // (0x3003) on SwiftShader, BAD_MATCH (0x300d) on some
+                    // HALs. A timeout only warns; the attach is attempted
+                    // anyway, exactly as before.
+                    if !sess.wait_closed(1000) {
+                        log::warn("timestamp overlay: probe session did not report closed within 1s — attaching anyway");
+                    }
                     let setup = (|| -> Result<(), String> {
                         g.start()?;
                         g.attach_window(surface)?;
@@ -2122,46 +2185,11 @@ unsafe fn run_camera(
     }
 
     {
-        // Anything left as `.mp4.part` by a previous kill has no moov atom
-        // and is not playable as-is — but it is the only copy of the
-        // footage before the crash, so stash it in Recovered/ instead of
-        // deleting it. The sidecar .idx file (if any) goes with it; a
-        // future repair pass can rebuild the moov from the index.
-        //
-        // No age gate any more: the old 6 h cutoff also skipped every
-        // kill the user relaunched within 6 h, so the repair sweep below
-        // found nothing and `recovered_parts` stayed 0 (force-stop test,
-        // 2026-12-01). A live segment is recognised by the LIVE_PARTS
-        // registry instead — Seg::open registers before the file exists
-        // — so age 0 is safe. The sweep is serialised: in `both` mode
-        // two camera threads run it at start, and two concurrent sweeps
-        // would both attempt the same stashed file.
-        let _sweep_guard = REPAIR_SWEEP_LOCK.lock().ok();
-        let live = live_parts().lock().map(|g| g.clone()).unwrap_or_default();
-        let stashed = stash_parts_except(dir, 0, &live);
-        if !stashed.is_empty() {
-            stats
-                .recovered_parts
-                .fetch_add(stashed.len() as u64, Ordering::Relaxed);
-            for p in &stashed {
-                log::info(&format!(
-                    "recovered part stashed: {}",
-                    p.file_name().and_then(|n| n.to_str()).unwrap_or("?")
-                ));
-            }
-        }
-
-        // Stage 2 (repair): rebuild any .part stashed in Recovered/ by a
-        // previous killed run. Never deletes a file it could not save;
-        // see core/src/repair.rs. Repaired clips land in the main folder
-        // as PAVISE_<stamp>_recovered.mp4.
-        let repair_report = crate::repair::repair_recovered(dir);
-        stats
-            .recovered_parts
-            .fetch_add(repair_report.repaired as u64, Ordering::Relaxed);
-        for line in repair_report.log_lines() {
-            log::info(line);
-        }
+        // Stash + repair of orphaned `.part` files from a previous kill.
+        // The sweep lock is held only inside repair_sweep() — see its
+        // docs — so the second camera in `both` mode is never blocked
+        // here while the first one records.
+        repair_sweep(dir, stats);
 
         let recording_started = std::time::Instant::now();
         let mut stall_logged = false;
