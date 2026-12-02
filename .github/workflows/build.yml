@@ -70,8 +70,26 @@ jobs:
       - name: Verify JNI exports match the Java natives
         run: python3 scripts/check_jni.py
 
+      # The Play bundle is a manual-upload artifact, never auto-published.
+      # Building it here proves the .aab stays buildable on every change;
+      # the bundletool step rebuilds the Play APK itself (build_aab.sh runs
+      # build.sh with FLAVOUR=play), so this runs after the APK build.
+      - name: Build Play bundle (.aab)
+        if: matrix.flavour == 'play'
+        run: |
+          set -euo pipefail
+          curl -sSL -o bundletool.jar https://github.com/google/bundletool/releases/download/1.18.0/bundletool-all-1.18.0.jar
+          BUNDLETOOL="$PWD/bundletool.jar" SIGN=0 bash scripts/build_aab.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: pavise-apk-${{ matrix.flavour }}
           path: dist/*.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.flavour == 'play'
+        with:
+          name: pavise-aab-play
+          path: dist/*.aab
           if-no-files-found: error
