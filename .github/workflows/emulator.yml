@@ -89,12 +89,11 @@ jobs:
       - name: Run the app on an emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
-        # The emulator boots with -no-audio, so its mic opens but delivers
+                  # The emulator boots with -no-audio, so its mic opens but delivers
         # nothing; without this the hardened audio checks in
         # emulator-smoke.sh fail the run for want of a microphone the
         # emulator was told not to have. (Same env as main's workflow.)
         PAVISE_EMULATOR_NO_AUDIO: "1"
-        
         with:
           api-level: ${{ matrix.api-level }}
           target: google_apis
