@@ -440,10 +440,15 @@ if so_has "EGL window surface attached"; then
     TIMESTAMP_FAIL=1
   fi
   if [ -s clip-back.mp4 ] && command -v ffmpeg >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    # Crop is the stamp's true footprint, not the whole bottom-left
+    # quadrant: overlay_quad draws the 640x48 bitmap 16 px from the
+    # bottom-left, capped at 0.4x the video width. The old half-width
+    # crop passed vacuously — the emulator's test pattern has white
+    # pixels in it even with no stamp burned in.
     ffmpeg -v error -ss 10 -i clip-back.mp4 -frames:v 1 \
-      -vf "crop=iw/2:ih/8:0:ih*7/8,format=gray" -f rawvideo -y /tmp/stamp-a.raw 2>/dev/null || true
+      -vf "crop=iw/3:ih/16:0:ih*15/16,format=gray" -f rawvideo -y /tmp/stamp-a.raw 2>/dev/null || true
     ffmpeg -v error -ss 13 -i clip-back.mp4 -frames:v 1 \
-      -vf "crop=iw/2:ih/8:0:ih*7/8,format=gray" -f rawvideo -y /tmp/stamp-b.raw 2>/dev/null || true
+      -vf "crop=iw/3:ih/16:0:ih*15/16,format=gray" -f rawvideo -y /tmp/stamp-b.raw 2>/dev/null || true
     STAMP=$(python3 - "$@" <<'PYEOF2'
 import sys
 try:

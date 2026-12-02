@@ -7,7 +7,7 @@ use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
@@ -53,10 +53,37 @@ const RECENT_CAP: usize = 8;
 // Some OEM firmwares dereference these, so they must be real functions
 // rather than null pointers in a zeroed struct.
 
-/// Set when the camera is taken away (another client opened it, or the system
-/// revoked it). The capture loop reads this and stops with a real error instead of
-/// polling a dead device and recording nothing.
-static CAMERA_LOST: AtomicBool = AtomicBool::new(false);
+/// Which cameras the camera service has reported lost, as a bitmask:
+/// bit 0 = back, bit 1 = front. This used to be one global flag, so one
+/// camera's disconnect stopped the other camera's recording too (S23 FE,
+/// 2026-12-02: the back device errored and the front clip died with it).
+/// Each camera thread now watches only its own bit.
+static CAMERA_LOST: AtomicU32 = AtomicU32::new(0);
+
+/// PreviewCtl slot (and bit position in CAMERA_LOST) for a camera tag.
+fn camera_slot(tag: &str) -> u8 {
+    if tag == "front" {
+        1
+    } else {
+        0
+    }
+}
+
+fn camera_lost(slot: u8) -> bool {
+    CAMERA_LOST.load(Ordering::Acquire) & (1u32 << slot) != 0
+}
+
+fn set_camera_lost(slot: u8) {
+    CAMERA_LOST.fetch_or(1u32 << slot, Ordering::Release);
+}
+
+fn camera_name(slot: u8) -> &'static str {
+    match slot {
+        0 => "back",
+        1 => "front",
+        _ => "unknown",
+    }
+}
 
 /// Paths of `.part` segments this process is currently writing, one per
 /// open `Seg`. `Seg::open` registers its path BEFORE creating the file
@@ -120,16 +147,59 @@ impl TimedBarrier {
 }
 
 
-unsafe extern "C" fn on_device_disconnected(_ctx: *mut c_void, _dev: *mut ACameraDevice) {
-    CAMERA_LOST.store(true, Ordering::Release);
-    log::warn("camera device disconnected");
+/// Contexts handed to the camera service so a disconnect/error names its
+/// camera. The old callbacks passed NULL, so "camera device error code 4"
+/// could not say which camera disconnected — and the global flag it set
+/// stopped both cameras. The context is a pointer to a static tag byte
+/// (0 = back, 1 = front), so it stays valid for the device's lifetime.
+static CAM_TAG_BACK: u8 = 0;
+static CAM_TAG_FRONT: u8 = 1;
+
+fn cam_tag_ptr(slot: u8) -> *mut c_void {
+    if slot == 1 {
+        &CAM_TAG_FRONT as *const u8 as *mut c_void
+    } else {
+        &CAM_TAG_BACK as *const u8 as *mut c_void
+    }
 }
-unsafe extern "C" fn on_device_error(_ctx: *mut c_void, _dev: *mut ACameraDevice, e: c_int) {
+
+/// Slot from a device-callback context, or 0xff when the context is NULL
+/// (a callback registered before this fix, or a HAL that drops it).
+fn cam_slot_from_ctx(ctx: *mut c_void) -> u8 {
+    if ctx.is_null() {
+        return 0xff;
+    }
+    unsafe { *(ctx as *const u8) }
+}
+
+unsafe extern "C" fn on_device_disconnected(ctx: *mut c_void, _dev: *mut ACameraDevice) {
+    let slot = cam_slot_from_ctx(ctx);
+    if slot == 0xff {
+        CAMERA_LOST.store(0b11, Ordering::Release);
+    } else {
+        set_camera_lost(slot);
+    }
+    log::warn(&format!(
+        "camera device disconnected [{}]",
+        camera_name(slot)
+    ));
+}
+unsafe extern "C" fn on_device_error(ctx: *mut c_void, _dev: *mut ACameraDevice, e: c_int) {
     // 1 = CAMERA_ERROR_CAMERA_IN_USE, 2 = MAX_CAMERAS_IN_USE, 3 = CAMERA_DISABLED,
     // 4 = CAMERA_DISCONNECTED (NDK numbering differs from the Java constants, so name
     // them from the value rather than assuming).
-    CAMERA_LOST.store(true, Ordering::Release);
-    log::warn(&format!("camera device error code {} ({})", e, error_name(e)));
+    let slot = cam_slot_from_ctx(ctx);
+    if slot == 0xff {
+        CAMERA_LOST.store(0b11, Ordering::Release);
+    } else {
+        set_camera_lost(slot);
+    }
+    log::warn(&format!(
+        "camera device error code {} ({}) [{}]",
+        e,
+        error_name(e),
+        camera_name(slot)
+    ));
 }
 
 fn error_name(e: c_int) -> &'static str {
@@ -181,9 +251,9 @@ unsafe extern "C" fn on_session_active(_ctx: *mut c_void, _s: *mut ACameraCaptur
     let _ = _s;
 }
 
-fn device_state_callbacks() -> ACameraDevice_StateCallbacks {
+fn device_state_callbacks(slot: u8) -> ACameraDevice_StateCallbacks {
     ACameraDevice_StateCallbacks {
-        context: std::ptr::null_mut(),
+        context: cam_tag_ptr(slot),
         onDisconnected: Some(on_device_disconnected),
         onError: Some(on_device_error),
     }
@@ -392,6 +462,15 @@ struct Seg {
     idx: Option<BufWriter<File>>,
     path: PathBuf,
     start_us: i64,
+    /// Samples accepted by the muxer. A segment that closes with 0 frames
+    /// and a tiny file is a rotation on a PTS jump (or a muxer that
+    /// rejected every sample) — the count makes that visible in the log.
+    frames: u64,
+    /// Wall time the segment opened, so an early rotation can be told
+    /// apart from a genuine 60 s segment.
+    opened_at: std::time::Instant,
+    /// Log a muxer write rejection once per segment, not once per frame.
+    write_failed_logged: bool,
     /// Generation captured when this segment opened; see Stats::protect_gen.
     gen: u64,
 }
@@ -532,6 +611,9 @@ impl Seg {
             idx,
             path,
             start_us: -1,
+            frames: 0,
+            opened_at: std::time::Instant::now(),
+            write_failed_logged: false,
             gen,
         })
     }
@@ -546,7 +628,23 @@ impl Seg {
         }
         let mut w = *info;
         w.presentationTimeUs = (info.presentationTimeUs - self.start_us).max(0);
-        AMediaMuxer_writeSampleData(self.muxer, track, data, &w);
+        let st = AMediaMuxer_writeSampleData(self.muxer, track, data, &w);
+        if st != media_status_t::AMEDIA_OK {
+            // The muxer rejects samples whose timestamps are not strictly
+            // increasing (and a few other malformed inputs). The status
+            // used to be ignored, so a segment whose samples were all
+            // rejected closed at 0 kB with no explanation in the log.
+            if !self.write_failed_logged {
+                self.write_failed_logged = true;
+                log::warn(&format!(
+                    "muxer rejected a {} sample (status {}): samples are being lost",
+                    if track == self.vtrack { "video" } else { "audio" },
+                    st.0
+                ));
+            }
+            return;
+        }
+        self.frames += 1;
         // Sidecar record. pts is rebased to the segment start,
         // matching the timestamps the muxer wrote.
         if let Some(idx) = self.idx.as_mut() {
@@ -609,9 +707,11 @@ impl Seg {
         stats.note_closed(&path);
         let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         log::info(&format!(
-            "closed {} ({} kB{})",
+            "closed {} ({} kB, {} frames, {:.1}s wall{})",
             path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
             bytes / 1024,
+            self.frames,
+            self.opened_at.elapsed().as_secs_f64(),
             if path.to_string_lossy().contains("_lock") { ", locked" } else { "" }
         ));
         if let Ok(mut g) = stats.last_file.lock() {
@@ -958,7 +1058,7 @@ impl Recorder {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        CAMERA_LOST.store(false, Ordering::Release);
+        CAMERA_LOST.store(0, Ordering::Release);
 
         // Dual audio, Stage 2: one mic, two encoders. When it is on
         // (`both` mode + sound on + the opt-in toggle), a dedicated
@@ -1127,6 +1227,34 @@ fn ensure_space(dir: &Path, keep: usize, tag: &str, max_age_days: u32, stats: &S
     true
 }
 
+/// Drain (and drop) encoder output already queued before a session
+/// switch, without counting frames or opening segments.
+///
+/// The probe phase leaves direct-path frames in the encoder's output
+/// queue; the compositor then stamps frames with the camera timestamp,
+/// and the two regimes disagree about the PTS base. A segment opened on
+/// a leftover direct frame rotates the moment the first composited frame
+/// arrives — its PTS jumps by far more than a segment length — leaving a
+/// 0 kB stub as the run's first file (S23 FE, 2026-12-02). Dropping the
+/// leftovers makes the first segment start clean on composited frames.
+/// Bounded and timeout-0, so it cannot stall the start.
+unsafe fn drain_encoder_output(codec: *mut AMediaCodec) -> usize {
+    let mut dropped = 0usize;
+    for _ in 0..64 {
+        let mut info: AMediaCodecBufferInfo = std::mem::zeroed();
+        let idx = AMediaCodec_dequeueOutputBuffer(codec, &mut info, 0);
+        if idx >= 0 {
+            AMediaCodec_releaseOutputBuffer(codec, idx as usize, false);
+            dropped += 1;
+        } else {
+            // -1: queue empty. -2/-3: format change / try again later —
+            // nothing queued to drop either way.
+            break;
+        }
+    }
+    dropped
+}
+
 unsafe fn pump_video(
     codec: *mut AMediaCodec,
     vfmt: &mut *mut AMediaFormat,
@@ -1176,9 +1304,10 @@ unsafe fn pump_video(
                     *seg = Seg::open(*vfmt, afmt, dir, tag, stats.protect_gen.load(Ordering::Acquire));
                     match seg.as_ref() {
                         Some(s) => log::info(&format!(
-                            "segment open: {} (tracks: video{})",
+                            "segment open: {} (tracks: video{}, first pts {}us)",
                             s.path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
-                            if afmt.is_null() { "" } else { "+audio" }
+                            if afmt.is_null() { "" } else { "+audio" },
+                            info.presentationTimeUs
                         )),
                         None => {
                             if !open_failed_logged {
@@ -1195,6 +1324,19 @@ unsafe fn pump_video(
                         s.write(s.vtrack, p, &info);
                         stats.bytes.fetch_add(info.size as u64, Ordering::Relaxed);
                         if s.start_us >= 0 && info.presentationTimeUs - s.start_us >= seg_us {
+                            // The PTS span is what decides a rotation, so log
+                            // it with the segment's age: a jump of far more
+                            // than a segment length minutes into a run is a
+                            // clock-base change, and a segment that rotates
+                            // after a fraction of a second with one frame is
+                            // the 0 kB stub of 2026-12-02, not 60 s of video.
+                            log::info(&format!(
+                                "segment rotation: pts span {}us over {} frames in {:.1}s wall (segment is {}s)",
+                                info.presentationTimeUs - s.start_us,
+                                s.frames,
+                                s.opened_at.elapsed().as_secs_f64(),
+                                cfg.segment_seconds
+                            ));
                             if let Some(done) = seg.take() {
                                 done.close(stats);
                             }
@@ -1284,6 +1426,10 @@ struct Session {
     /// Callback context. Boxed so the address handed to the camera stays put; the
     /// callbacks write `ready` when the session finishes configuring.
     ctx: Box<SessionCtx>,
+    /// Which camera this session belongs to (0 = back, 1 = front): the
+    /// device-lost flag is per camera, so the session must know which bit
+    /// to watch in wait_ready / wait_closed.
+    slot: u8,
     /// Contexts of sessions closed by `rebuild`. `ACameraCaptureSession_close`
     /// is asynchronous: the camera may still deliver onClosed/onReady for a
     /// closed session after `close()` returns, and those callbacks hold a
@@ -1296,11 +1442,43 @@ struct Session {
 }
 
 impl Session {
+    /// Build a capture session for this encoder (+ optional preview output).
+    ///
+    /// If session creation fails while a preview output is attached, retry
+    /// once encoder-only: a dead preview window must never kill a
+    /// recording. S23 FE, 2026-12-02 — the back camera's session was
+    /// rejected for all six size/template candidates because PreviewCtl
+    /// still held the soft-preview ImageReader surface after the reader
+    /// was closed; the front camera (no preview window) built fine.
+    /// The two failing calls are logged separately with their numeric
+    /// statuses: the old single line could not say which one rejected.
     unsafe fn build(
         dev: *mut ACameraDevice,
         enc: *mut ANativeWindow,
         preview_win: usize,
         template: ACameraDevice_request_template,
+        slot: u8,
+    ) -> Option<Session> {
+        match Self::build_inner(dev, enc, preview_win, template, slot) {
+            Some(s) => Some(s),
+            None => {
+                if preview_win == 0 {
+                    return None;
+                }
+                log::warn(
+                    "session: createCaptureSession failed with a preview output — retrying encoder-only",
+                );
+                Self::build_inner(dev, enc, 0, template, slot)
+            }
+        }
+    }
+
+    unsafe fn build_inner(
+        dev: *mut ACameraDevice,
+        enc: *mut ANativeWindow,
+        preview_win: usize,
+        template: ACameraDevice_request_template,
+        slot: u8,
     ) -> Option<Session> {
         let mut s = Session {
             container: std::ptr::null_mut(),
@@ -1316,6 +1494,7 @@ impl Session {
                 closed: AtomicBool::new(false),
                 proved: AtomicBool::new(false),
             }),
+            slot,
             retired_ctxs: Vec::new(),
         };
 
@@ -1349,10 +1528,19 @@ impl Session {
         }
 
         let scb = session_state_callbacks(&mut *s.ctx as *mut SessionCtx as *mut c_void);
-        if ACameraDevice_createCaptureSession(dev, s.container, &scb, &mut s.session).0 != 0
-            || ACameraDevice_createCaptureRequest(dev, template, &mut s.request).0 != 0
-        {
-            log::warn("createCaptureSession or createCaptureRequest was rejected");
+        let sess_st = ACameraDevice_createCaptureSession(dev, s.container, &scb, &mut s.session).0;
+        let req_st = if sess_st == 0 {
+            ACameraDevice_createCaptureRequest(dev, template, &mut s.request).0
+        } else {
+            0
+        };
+        if sess_st != 0 || req_st != 0 {
+            log::warn(&format!(
+                "createCaptureSession status {} / createCaptureRequest status {} — rejected (preview window {})",
+                sess_st,
+                req_st,
+                if preview_win == 0 { "none" } else { "attached" }
+            ));
             s.close();
             return None;
         }
@@ -1415,7 +1603,7 @@ impl Session {
             if self.ctx.ready.load(Ordering::Acquire) {
                 return true;
             }
-            if CAMERA_LOST.load(Ordering::Acquire) {
+            if camera_lost(self.slot) {
                 return false;
             }
         }
@@ -1445,7 +1633,7 @@ impl Session {
             if self.ctx.closed.load(Ordering::Acquire) {
                 return true;
             }
-            if CAMERA_LOST.load(Ordering::Acquire) {
+            if camera_lost(self.slot) {
                 return false;
             }
         }
@@ -1490,7 +1678,7 @@ impl Session {
                 attempt + 1,
                 last
             ));
-            if CAMERA_LOST.load(Ordering::Acquire) {
+            if camera_lost(self.slot) {
                 return last;
             }
             self.wait_ready(400);
@@ -1512,7 +1700,7 @@ impl Session {
         if !self.wait_closed(1000) {
             log::warn("capture session rebuild: previous session did not report closed within 1s — rebuilding anyway");
         }
-        match Session::build(dev, enc, preview_win, self.template) {
+        match Session::build(dev, enc, preview_win, self.template, self.slot) {
             Some(mut ns) => {
                 // Keep the old callback context alive (see `retired_ctxs`):
                 // the camera may still call onClosed/onReady on it after
@@ -1696,6 +1884,9 @@ unsafe fn run_camera(
     prime_barrier: Option<Arc<TimedBarrier>>,
 ) -> Result<(), String> {
     ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS as i32);
+    // Which camera this thread serves (0 = back, 1 = front): the
+    // device-lost flag and the session callbacks are per camera.
+    let slot = camera_slot(tag);
 
     let mgr = ACameraManager_create();
     if mgr.is_null() {
@@ -1704,7 +1895,7 @@ unsafe fn run_camera(
 
     let cid = CString::new(cam_id).map_err(|_| "bad camera id".to_string())?;
     let mut dev: *mut ACameraDevice = std::ptr::null_mut();
-    let cbs = device_state_callbacks();
+    let cbs = device_state_callbacks(slot);
     if ACameraManager_openCamera(mgr, cid.as_ptr(), &cbs as *const _ as *mut _, &mut dev).0 != 0
         || dev.is_null()
     {
@@ -1752,6 +1943,7 @@ unsafe fn run_camera(
             reader_win,
             preview.current(),
             ACameraDevice_request_template::TEMPLATE_PREVIEW,
+            slot,
         ) {
             Some(s) => s,
             None => {
@@ -1849,7 +2041,7 @@ unsafe fn run_camera(
                 continue;
             }
         };
-        let sess = match Session::build(dev, surface, preview.current(), template) {
+        let sess = match Session::build(dev, surface, preview.current(), template, slot) {
             Some(s) => s,
             None => {
                 ANativeWindow_release(surface);
@@ -2091,6 +2283,30 @@ unsafe fn run_camera(
         }
     }
 
+    // The compositor switch changes the PTS regime (direct-phase frames
+    // still queued in the encoder vs camera-timestamped composited
+    // frames). Drop the leftovers before the recording loop opens the
+    // first segment on one — see drain_encoder_output.
+    if compositor.is_some() {
+        let dropped = drain_encoder_output(codec);
+        if dropped > 0 {
+            log::info(&format!(
+                "timestamp overlay: dropped {} pre-switch encoder frame(s) so the first segment starts on composited timestamps",
+                dropped
+            ));
+        }
+        // The drained leftovers held the probe keyframe, and a segment
+        // that opens on a P-frame shows garbage until the next keyframe
+        // (1 s interval). Ask for a fresh one; best effort, ignored on
+        // codecs that do not honour it. The key is a plain string so no
+        // API-31 symbol is referenced (minSdk 26).
+        let key = CString::new("request-sync").unwrap_or_else(|_| CString::new("").unwrap());
+        let fmt = AMediaFormat_new();
+        AMediaFormat_setInt32(fmt, key.as_ptr(), 0);
+        let _ = AMediaCodec_setParameters(codec, fmt);
+        AMediaFormat_delete(fmt);
+    }
+
     if used != (cfg.width, cfg.height) {
         stats.set_error(format!(
             "{} camera: {}x{} not supported, recording at {}x{}",
@@ -2238,7 +2454,7 @@ unsafe fn run_camera(
                 ));
             }
 
-            if CAMERA_LOST.load(Ordering::Acquire) {
+            if camera_lost(slot) {
                 stats.set_error(format!(
                     "{} camera was taken over by another app or the system — recording stopped",
                     tag

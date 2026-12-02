@@ -461,6 +461,19 @@ pub fn parse_part(path: &Path) -> Result<PartInfo, RepairError> {
     let mut offset: u64 = 0;
     while offset + 8 <= file_len {
         let (typ, header_len, size) = read_box_header(&mut file, offset, file_len)?;
+        // A file killed mid-write can claim more bytes than are on disk:
+        // the muxer wrote the box header, then died before the payload.
+        // That is the normal shape of an interrupted segment, not proof
+        // the file is garbage — clamp the mdat to what actually exists
+        // and stop the walk there (nothing after a torn mdat is
+        // trustworthy). Any other torn box just ends the walk; the
+        // "no mdat" check below then decides the file's fate.
+        if size > file_len - offset {
+            if &typ == b"mdat" {
+                mdat = Some((offset + header_len, file_len - (offset + header_len)));
+            }
+            break;
+        }
         let payload_start = offset + header_len;
         let payload_len = size - header_len;
         match &typ {
@@ -1075,6 +1088,16 @@ pub fn repair_one(part_path: &Path, idx_path: &Path, out_dir: &Path) -> RepairOu
     match repair_one_inner(part_path, idx_path, out_dir) {
         Ok(out_name) => RepairOutcome::Repaired { out_name },
         Err(RepairError::Unrepairable(reason)) => RepairOutcome::Kept { reason },
+        // A corrupt .part is a file that was never valid (killed
+        // mid-write, torn header, no complete samples) — keep it
+        // quietly. FAILED is for unexpected errors (I/O); alarming on
+        // every interrupted segment hides the real failures and tells
+        // the user a recovery failed when there was nothing to recover
+        // (S23 FE, 2026-12-02: "box size runs past end of file" on a
+        // segment orphaned by a camera disconnect).
+        Err(RepairError::Corrupt(reason)) => RepairOutcome::Kept {
+            reason: format!("corrupt/truncated .part — kept: {}", reason),
+        },
         Err(e) => RepairOutcome::Failed {
             reason: format!("{}: {}", file_name, e),
         },
@@ -1570,6 +1593,56 @@ mod tests {
         let out = dir.join("PAVISE_20261201_120000_rear_recovered.mp4");
         let data = fs::read(&out).unwrap();
         assert_eq!(stsz_counts(&data), vec![1], "tail sample must be dropped");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_mdat_header_is_clamped_not_failed() {
+        // S23 FE, 2026-12-02: a segment orphaned by a camera disconnect
+        // failed repair with "box size runs past end of file" — the muxer
+        // wrote the mdat header, then died before the payload. The header
+        // claiming more bytes than exist is the normal shape of an
+        // interrupted segment: clamp the mdat to what is on disk and
+        // repair from the .idx, instead of failing.
+        let dir = test_dir("clamp");
+        let mut part = synthetic_part(&[&[0u8; 100]]);
+        // ftyp box is 32 bytes; patch the mdat size field (offset 32)
+        // to claim 5000 bytes past the end of the file.
+        let claimed = (part.len() + 5000) as u32;
+        part[32..36].copy_from_slice(&claimed.to_be_bytes());
+        let records = vec![rec(0, 0, 100, 1)];
+        let idx = synthetic_idx(&records, &[]);
+        let part_path = dir.join("Recovered/PAVISE_20261201_120000_rear.mp4.part");
+        let idx_path = dir.join("Recovered/PAVISE_20261201_120000_rear.mp4.idx");
+        fs::write(&part_path, &part).unwrap();
+        fs::write(&idx_path, &idx).unwrap();
+        let info = parse_part(&part_path).expect("truncated mdat must parse");
+        assert_eq!(
+            info.mdat_payload_len,
+            (part.len() - 40) as u64,
+            "mdat payload must clamp to the bytes on disk"
+        );
+        let report = repair_recovered(&dir);
+        assert_eq!(report.failed.len(), 0, "log: {:?}", report.log);
+        assert_eq!(report.repaired, 1, "log: {:?}", report.log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_part_is_kept_not_failed() {
+        // A .part that was never valid (garbage box headers, no mdat)
+        // must be kept quietly, not reported as a repair FAILED — the
+        // FAILED line used to alarm on every interrupted segment.
+        let dir = test_dir("corrupt");
+        let part_path = dir.join("Recovered/PAVISE_20261201_120000_rear.mp4.part");
+        let idx_path = dir.join("Recovered/PAVISE_20261201_120000_rear.mp4.idx");
+        fs::write(&part_path, vec![0xFFu8; 100]).unwrap();
+        fs::write(&idx_path, synthetic_idx(&[], &[])).unwrap();
+        let report = repair_recovered(&dir);
+        assert_eq!(report.repaired, 0);
+        assert_eq!(report.failed.len(), 0, "log: {:?}", report.log);
+        assert_eq!(report.kept.len(), 1);
+        assert!(part_path.exists(), "corrupt .part must be kept");
         let _ = fs::remove_dir_all(&dir);
     }
 

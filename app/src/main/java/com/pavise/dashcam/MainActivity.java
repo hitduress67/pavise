@@ -757,6 +757,19 @@ public class MainActivity extends Activity {
             softPreview = null;
         }
         lastSoftBitmap = null;
+        // The reader's surface was attached to PreviewCtl when the soft
+        // preview started; closing the reader does not detach it. A dead
+        // window left in the slot makes the recording session's
+        // createCaptureSession fail for that camera (S23 FE, 2026-12-02:
+        // back camera rejected x6 after the PR #10 preview fix stopped
+        // the TextureView listener overwriting it with a live surface).
+        // Detach here so the slot is empty when recording starts — the
+        // native side rebuilds encoder-only if a session still fails.
+        try {
+            int slot = "front".equals(prefs.getString("mode", "back")) ? 1 : 0;
+            attachPreview(slot, null);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void stopPreviewEngine() {
@@ -904,6 +917,7 @@ public class MainActivity extends Activity {
         cfg.put("fps", fps);
         cfg.put("audio", prefs.getBoolean("audio", true));
         cfg.put("dual_audio", prefs.getBoolean("dual_audio", false));
+        cfg.put("timestamp_overlay", prefs.getBoolean("timestamp_overlay", false));
         cfg.put("max_age_days", prefs.getInt("max_age_days", 0));
         return cfg;
     }
@@ -916,6 +930,13 @@ public class MainActivity extends Activity {
             String why = "";
             try {
                 ok = NativeBridge.nativeStart(recordingConfig().toString(), dir.getAbsolutePath());
+                if (ok && prefs.getBoolean("timestamp_overlay", false)) {
+                    // The overlay bitmap is rendered by Java; the native
+                    // compositor samples it once a second. Nothing ever
+                    // called start() before, so no stamp was ever drawn
+                    // even with the setting on (S23 FE, 2026-12-02).
+                    TimestampOverlay.start();
+                }
                 if (!ok) {
                     why = NativeBridge.nativeStatus();
                 }
@@ -943,6 +964,7 @@ public class MainActivity extends Activity {
 
     private void stopInProcess() {
         inProcess = false;
+        TimestampOverlay.stop();
         new Thread(() -> {
             try {
                 NativeBridge.nativeStop();

@@ -103,6 +103,7 @@ use ndk_sys::{
     ANativeWindow_release, ANativeWindow_setBuffersGeometry,
 };
 
+use crate::log;
 use crate::overlay;
 
 use ffi::*;
@@ -349,12 +350,25 @@ mod ffi {
 // ---------------------------------------------------------------------------
 
 /// `prio`: 4 = INFO, 5 = WARN, 6 = ERROR (android/log.h).
+///
+/// Every line is mirrored into pavise.log as well as logcat: the log the
+/// user pastes from the device is pavise.log, which has no logcat, so an
+/// EGL attach that only reached logcat looked like the compositor never
+/// ran at all (S23 FE, 2026-12-02 — no "EGL window surface attached"
+/// anywhere in pavise.log, while the front camera had in fact attached).
+/// The file sink is a no-op until Recorder::start sets it, so early
+/// lines are simply lost, never fatal.
 fn gl_log(prio: c_int, msg: &str) {
     let tag = CString::new("Pavise").unwrap_or_else(|_| CString::new("Pavise").unwrap());
     let text =
         CString::new(msg).unwrap_or_else(|_| CString::new("Pavise: <log message contained NUL>").unwrap());
     unsafe {
         ndk_sys::__android_log_write(prio, tag.as_ptr(), text.as_ptr());
+    }
+    if prio >= 5 {
+        log::warn(&format!("[egl] {}", msg));
+    } else {
+        log::info(&format!("[egl] {}", msg));
     }
 }
 
