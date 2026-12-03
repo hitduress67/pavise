@@ -3,6 +3,48 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.15.1 — the preview stops freezing, the phone rotates, the seconds keep up
+
+Three fixes for things John reported against 0.15.0 on the Galaxy S23 FE.
+
+**Fixed**
+
+- **The preview froze for a moment when recording started or stopped.** Two causes:
+  the code sat 600 ms waiting for a camera callback Samsung never sends before every
+  session build, and stopping the preview blocked its own restart after a short
+  recording (the 4 s start throttle). The session now tries its repeating request
+  straight away and a deliberate stop no longer counts as a failed start.
+- **After stopping, the compositor kept drawing into a dead surface.** The teardown
+  stopped the encoder before the GL render thread, so every new camera frame was one
+  more `eglSwapBuffers` into a surface that no longer existed — error 0x300d, up to
+  seven in a row, on both cameras, plus a stale GL error surfacing at the next
+  overlay upload. The teardown is reordered: session close, detach and stop the
+  compositor, then stop the encoder.
+- **The timestamp's seconds froze for a couple of seconds, then jumped.** In both
+  mode each camera rendered its own overlay bitmap on its own schedule, so the two
+  stamps drifted and a stale one was shown. Both cameras now share one overlay slot,
+  and the overlay renders to the wall-clock second boundary.
+- **The release workflow itself** ran `build.sh` directly, and that file has no
+  execute bit in git — the first v0.15.0 tag failed to build for that reason. The
+  workflow now runs it via `bash`, and the same trap is fixed in the power workflow.
+
+**Added**
+
+- **Landscape support.** The app followed the phone's orientation instead of staying
+  portrait-locked. Rotating no longer recreates the activity, so a recording keeps
+  going straight through a rotation; the preview re-lays out as a centre crop.
+- **A rebuilt video player.** Play/pause, a seek bar with current and total time,
+  fullscreen, keep-screen-on, previous/next clip, and Share / Keep / Delete from the
+  player. It resumes at the same position after a rotation and pauses when you leave
+  it.
+
+**Testing**
+
+- CI is green on main (build both flavours, emulator Record on Android 30/36 and
+  Install Play on Android 30/36). What CI cannot prove, and this release does not
+  claim: the Samsung HAL paths — the freeze, the post-stop errors, and the seconds
+  keeping up on a real camera image still need a phone to confirm.
+
 ## 0.15.0 — Play flavour, a stamp that actually burns in, and the S23 FE recording again
 
 Everything since 0.14.1, in the order it landed.
