@@ -38,7 +38,7 @@ jobs:
           ls -d "$SDK"/platforms/android-* "$SDK"/build-tools/* > /dev/null
 
       - name: Build the emulator ABI
-        run: ABI=x86_64 ./build.sh
+        run: ABI=x86_64 bash ./build.sh
 
       - name: Enable KVM
         run: |

@@ -870,6 +870,12 @@ public class MainActivity extends Activity {
             return;
         }
         previewOn = false;
+        // The 4 s start throttle must not punish a deliberate stop: this
+        // engine was running fine and was stopped so recording could take
+        // the cameras. Without the reset, stopping a short recording
+        // (< 4 s) left the preview frozen until the throttle expired
+        // (S23 FE, 2026-12-03).
+        lastPreviewAttempt = 0;
         // Stop the native preview engine so the recorder can open the
         // cameras. The SoftPreview reader is deliberately left in place:
         // its surface stays attached in PreviewCtl, so the recording
