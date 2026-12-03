@@ -62,7 +62,7 @@ jobs:
           KS_ALIAS: ${{ secrets.KS_ALIAS }}
         run: |
           set -euo pipefail
-          ./build.sh
+          bash ./build.sh
           APK=$(ls dist/Pavise-*-arm64-v8a.apk | head -1)
           echo "APK=$APK" >> "$GITHUB_ENV"
 
