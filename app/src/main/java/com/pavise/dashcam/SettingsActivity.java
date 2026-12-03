@@ -1,5 +1,6 @@
 package com.pavise.dashcam;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
@@ -7,6 +8,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
@@ -35,6 +37,7 @@ import java.util.Locale;
 public class SettingsActivity extends Activity {
 
     private static final int REQ_TREE = 42;
+    private static final int REQ_GPS = 43;
 
     private SharedPreferences prefs;
     private TextView retentionBtn, batchBtn, autoDeleteBtn, batteryBtn, pinBtn, thermalRow, keepBtn;
@@ -137,6 +140,39 @@ public class SettingsActivity extends Activity {
                 10f, Ui.DIM);
         tsHint.setPadding(0, Ui.dp(this, 8), 0, 0);
         rec.addView(tsHint);
+
+        // GitHub version only: the Play build never declares the location
+        // permission, so this row is not shown there at all.
+        if (BuildFlavour.IS_GITHUB) {
+            TextView gpsLabel = Ui.fieldLabel(this, "GPS speed stamp");
+            gpsLabel.setPadding(0, Ui.dp(this, 14), 0, 0);
+            rec.addView(gpsLabel);
+            Ui.Segmented segGps = new Ui.Segmented(this, new String[]{"Off", "On"},
+                    prefs.getBoolean("gps_stamp", false) ? 1 : 0,
+                    i -> {
+                        if (i == 1) {
+                            if (GpsTracker.hasPermission(this)) {
+                                prefs.edit().putBoolean("gps_stamp", true)
+                                        .putBoolean("timestamp_overlay", true).apply();
+                            } else {
+                                // Ask first; the switch only sticks if the
+                                // permission lands (see onRequestPermissionsResult).
+                                requestPermissions(
+                                        new String[]{Manifest.permission.ACCESS_FINE_LOCATION},
+                                        REQ_GPS);
+                            }
+                        } else {
+                            prefs.edit().putBoolean("gps_stamp", false).apply();
+                        }
+                        render();
+                    });
+            addTop(rec, segGps, 8);
+            TextView gpsHint = Ui.text(this,
+                    "Burns your speed and coordinates into the video, next to the time. Uses GPS only while recording, and turns the timestamp on with it. Off by default; takes effect on the next recording.",
+                    10f, Ui.DIM);
+            gpsHint.setPadding(0, Ui.dp(this, 8), 0, 0);
+            rec.addView(gpsHint);
+        }
 
         batchBtn = Ui.button(this, "", Ui.TEXT);
         batchBtn.setOnClickListener(v -> cycleBatch());
@@ -611,6 +647,24 @@ public class SettingsActivity extends Activity {
         if (req == REQ_TREE && res == RESULT_OK && data != null && data.getData() != null) {
             Storage.persistPermission(this, data);
             Storage.setTree(this, data.getData());
+            render();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+            int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_GPS) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                // The speed is burned into the same stamp as the time.
+                prefs.edit().putBoolean("gps_stamp", true)
+                        .putBoolean("timestamp_overlay", true).apply();
+            }
+            // Denied: the prefs never changed, so render() flips the
+            // switch back to Off instead of leaving it on with no data.
             render();
         }
     }

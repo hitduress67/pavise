@@ -254,15 +254,33 @@ public class DashcamService extends Service {
             // Try the microphone type first (Android 14 silences a service that does not
             // declare it), then camera only, then no type at all. A device that refuses one
             // of these can still record, and which one it refuses is worth knowing.
+            // The location type joins the first attempt only when the GPS stamp is on
+            // and permitted: without it, location access from the service would be
+            // background access and the fixes would never arrive. A device that
+            // refuses the location type falls back to camera(+mic) and records
+            // without speed — the stamp shows the time alone.
+            boolean withGps = getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
+                    .getBoolean("gps_stamp", false) && GpsTracker.hasPermission(this);
             int[][] attempts;
             if (withMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                attempts = new int[][]{
+                attempts = withGps ? new int[][]{
+                        {ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                                | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                                | ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION},
+                        {ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                                | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE},
+                        {ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA},
+                } : new int[][]{
                         {ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                                 | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE},
                         {ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA},
                 };
             } else {
-                attempts = new int[][]{{ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA}};
+                attempts = withGps ? new int[][]{
+                        {ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                                | ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION},
+                        {ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA},
+                } : new int[][]{{ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA}};
             }
             Throwable lastThrow = null;
             for (int[] type : attempts) {
@@ -327,16 +345,26 @@ public class DashcamService extends Service {
             boolean timestampOn = getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
                     .getBoolean("timestamp_overlay", false);
             cfg.put("timestamp_overlay", timestampOn);
+            boolean gpsOn = getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
+                    .getBoolean("gps_stamp", false);
             cfg.put("max_age_days", recMaxAge);
             File dir = Storage.writeDir(this);
             boolean ok = NativeBridge.nativeStart(cfg.toString(), dir.getAbsolutePath());
             isRunning = ok;
-            if (ok && timestampOn) {
+            if (ok && gpsOn) {
+                // Location only while recording, and only with the
+                // permission the user granted for the stamp. On a build
+                // without the permission (Play) this refuses to start.
+                GpsTracker.start(this);
+            }
+            if (ok && (timestampOn || gpsOn)) {
                 // The overlay bitmap is rendered by Java; the native
                 // compositor samples it once a second. Nothing ever
                 // called start() before, so no stamp was ever drawn even
-                // with the setting on (S23 FE, 2026-12-02).
-                TimestampOverlay.start();
+                // with the setting on (S23 FE, 2026-12-02). The GPS stamp
+                // is the same bitmap with speed and coordinates added, so
+                // it starts the overlay even with the time switch off.
+                TimestampOverlay.start(gpsOn);
             }
             // Surface any .part files the engine stashed on this start, so
             // the main screen can say so instead of silently keeping them.
@@ -651,6 +679,7 @@ public class DashcamService extends Service {
             Log.e(TAG, "nativeStop failed", t);
         }
         TimestampOverlay.stop();
+        GpsTracker.stop();
         isRunning = false;
         releaseWakeLock();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -695,6 +724,7 @@ public class DashcamService extends Service {
             } catch (Throwable ignored) {
             }
             TimestampOverlay.stop();
+            GpsTracker.stop();
             isRunning = false;
         }
         migrating = false;

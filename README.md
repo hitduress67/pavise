@@ -102,6 +102,11 @@ can never touch — while recording keeps going.
 **Date and time on the video.** Every recording is stamped with the date and
 time it was taken, burned into the picture.
 
+**Speed and location on the video, if you want them.** In the GitHub version
+you can turn on the GPS stamp in Settings: your speed and coordinates are
+burned into the video next to the time, using GPS only while recording. The
+Play Store version never asks for location.
+
 **Sound included.** Audio is recorded with the video. In dual-camera mode
 you can also turn on dual audio in Settings, so the front video gets its own
 sound track too.

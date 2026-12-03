@@ -35,9 +35,11 @@ ET.register_namespace("android", ANDROID)
 PLAY_PACKAGE = "com.pavise.dashcam.play"
 GITHUB_PACKAGE = "com.pavise.dashcam"
 
-# Permissions that must never appear in a Play manifest. GPS/speed is not
-# in v1 at all: no location permission is declared in either flavour, and
-# this list makes adding one to the Play build a loud failure.
+# Permissions that must never appear in a Play manifest. The GPS speed
+# stamp is GitHub-only (opt-in, foreground access while recording): the
+# location permissions are declared in the canonical manifest and stripped
+# here, and this list makes any of them reaching the Play build a loud
+# failure.
 FORBIDDEN = {
     "android.permission.INTERNET",
     "android.permission.REQUEST_INSTALL_PACKAGES",
@@ -96,6 +98,16 @@ def main():
             if name in FORBIDDEN:
                 parent.remove(child)
 
+    # --- Play: the location foreground-service type goes with the
+    # permission. Without it the Play service is camera|microphone only,
+    # and the service never passes the location type to startForeground().
+    for svc in root.iter("service"):
+        fgs = svc.get(f"{{{ANDROID}}}foregroundServiceType")
+        if fgs:
+            types = [t.strip() for t in fgs.split("|")
+                     if t.strip() and t.strip() != "location"]
+            svc.set(f"{{{ANDROID}}}foregroundServiceType", "|".join(types))
+
     # --- Play: the provider authority must be unique per package ---------
     for provider in root.iter("provider"):
         auth = provider.get(f"{{{ANDROID}}}authorities")
@@ -112,6 +124,10 @@ def main():
     bad = sorted(perms & FORBIDDEN)
     if bad:
         fail(f"forbidden permission(s) survived into the Play manifest: {bad}")
+    for svc in root.iter("service"):
+        fgs = svc.get(f"{{{ANDROID}}}foregroundServiceType") or ""
+        if "location" in [t.strip() for t in fgs.split("|")]:
+            fail("location foreground-service type survived into the Play manifest")
     missing = sorted(REQUIRED - perms)
     if missing:
         fail(f"required permission(s) missing from the Play manifest: {missing}")

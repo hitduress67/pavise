@@ -6,7 +6,8 @@
 //! ```text
 //! camera ──► SurfaceTexture ──► EGL/GLES2 quad ──► encoder input surface
 //!                                        ▲
-//!              overlay bitmap (640x48, once/sec, from Java)
+//!              overlay bitmap (640x48, or 640x96 with the GPS stamp,
+//!              once/sec, from Java)
 //!              drawn as a second textured quad, bottom-left
 //! ```
 //!

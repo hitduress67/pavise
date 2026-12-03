@@ -138,7 +138,7 @@ adb install -r -g "$APK" || { echo "FAIL: install"; exit 1; }
 
 say "grant runtime permissions"
 for p in android.permission.CAMERA android.permission.RECORD_AUDIO \
-         android.permission.POST_NOTIFICATIONS; do
+         android.permission.POST_NOTIFICATIONS android.permission.ACCESS_FINE_LOCATION; do
   adb shell pm grant "$PKG" "$p" 2>/dev/null || echo "  (already granted: $p)"
 done
 
@@ -167,13 +167,15 @@ else
   echo "  this build has no moov rebuilder — kill test requires the orphan to survive, not a repair"
 fi
 
-say "set test preferences: both cameras + timestamp overlay on"
+say "set test preferences: both cameras + timestamp overlay + GPS stamp on"
 # The default mode is back-only and the timestamp is off by default, so the
 # unmodified app would never exercise either path in CI — which is how the
 # both-mode back-camera failure and the EGL failure stayed invisible. Write
 # the prefs file directly (adb root works on these images) before the first
 # launch, then verify it landed; a silent fallback to the defaults would
-# re-hide exactly the bugs this run is for.
+# re-hide exactly the bugs this run is for. The GPS stamp is inert on the
+# Play flavour (no location permission declared, so GpsTracker refuses to
+# start), which is exactly the Play behaviour under test.
 adb root >/dev/null 2>&1 && sleep 2
 adb shell am force-stop "$PKG" >/dev/null 2>&1 || true
 adb shell "mkdir -p /data/data/$PKG/shared_prefs"
@@ -182,13 +184,14 @@ adb shell "cat > /data/data/$PKG/shared_prefs/pavise.xml <<'EOF'
 <map>
 <string name=\"mode\">both</string>
 <boolean name=\"timestamp_overlay\" value=\"true\" />
+<boolean name=\"gps_stamp\" value=\"true\" />
 </map>
 EOF"
 APP_UID=$(adb shell stat -c %u /data/data/$PKG 2>/dev/null | tr -d '\r')
 adb shell "chown ${APP_UID}:${APP_UID} /data/data/$PKG/shared_prefs/pavise.xml; chmod 660 /data/data/$PKG/shared_prefs/pavise.xml" 2>/dev/null || true
 PREFS_OK=$(adb shell "grep -c 'name=\"mode\">both' /data/data/$PKG/shared_prefs/pavise.xml" 2>/dev/null | tr -d '\r')
 if [ "${PREFS_OK:-0}" -ge 1 ]; then
-  echo "  prefs written: mode=both, timestamp_overlay=true"
+  echo "  prefs written: mode=both, timestamp_overlay=true, gps_stamp=true"
 else
   echo "FAIL: could not write test preferences — both-mode and timestamp would not be exercised"
   exit 1
@@ -321,6 +324,11 @@ adb shell input swipe "$((SW / 2))" $((SH * 3 / 4)) "$((SW / 2))" $((SH / 4)) 30
 sleep 2
 
 say "press Start recording"
+# Feed the GPS provider a fixed position before recording starts, so the
+# speed stamp has a fix to burn in. A static fix reports 0 km/h, which is
+# fine: the check is that a fix arrives and the stamp carries it, not that
+# the phone is moving.
+adb emu geo fix -0.12755 51.50722 2>/dev/null || echo "  (geo fix not accepted by this emulator)"
 if ! tap_label "Start recording" "engine start.*preview=false"; then
   echo "WARN: the harness could not tap Start — falling back to the autostart hook so the"
   echo "      rest of the run still tests recording. This is a harness limitation; the button"
@@ -495,11 +503,17 @@ if so_has "EGL window surface attached"; then
     # quadrant: overlay_quad draws the 640x48 bitmap 16 px from the
     # bottom-left, capped at 0.4x the video width. The old half-width
     # crop passed vacuously — the emulator's test pattern has white
-    # pixels in it even with no stamp burned in.
+    # pixels in it even with no stamp burned in. With the GPS stamp on,
+    # the bitmap is 96 tall instead of 48, so the crop doubles in height
+    # or it only sees the coordinates line — which never changes under a
+    # fixed geo fix, and the diff check would fail on a stamp that is
+    # actually there.
+    CROP_H="ih/16"; CROP_Y="ih*15/16"
+    if grep -q "gps: first fix" pavise-*.txt 2>/dev/null; then CROP_H="ih/8"; CROP_Y="ih*7/8"; fi
     ffmpeg -v error -ss 10 -i clip-back.mp4 -frames:v 1 \
-      -vf "crop=iw/3:ih/16:0:ih*15/16,format=gray" -f rawvideo -y /tmp/stamp-a.raw 2>/dev/null || true
+      -vf "crop=iw/3:${CROP_H}:0:${CROP_Y},format=gray" -f rawvideo -y /tmp/stamp-a.raw 2>/dev/null || true
     ffmpeg -v error -ss 13 -i clip-back.mp4 -frames:v 1 \
-      -vf "crop=iw/3:ih/16:0:ih*15/16,format=gray" -f rawvideo -y /tmp/stamp-b.raw 2>/dev/null || true
+      -vf "crop=iw/3:${CROP_H}:0:${CROP_Y},format=gray" -f rawvideo -y /tmp/stamp-b.raw 2>/dev/null || true
     STAMP=$(python3 - "$@" <<'PYEOF2'
 import sys
 try:
@@ -531,6 +545,18 @@ PYEOF2
   fi
 else
   echo "  WARN: this build has no EGL timestamp path — stamp visibility cannot be verified here"
+fi
+
+say "gps: did a fix arrive while recording?"
+# The stamp was on with a geo fix set before recording, so a fix must have
+# arrived — the log line carries the coordinates and the speed, which is the
+# proof the tracker ran, not just that the setting exists. A static geo fix
+# reports 0 km/h; the check is arrival, not motion.
+if grep -q "gps: first fix" pavise-*.txt 2>/dev/null; then
+  echo "PASS: $(grep -h "gps: first fix" pavise-*.txt | tail -1)"
+else
+  echo "FAIL: GPS stamp was on with a geo fix set, but no fix arrived in the log"
+  GPS_FAIL=1
 fi
 
 say "assertions"
@@ -617,6 +643,7 @@ if [ "${BACK_FILES:-0}" -lt 1 ] || [ "${FRONT_FILES:-0}" -lt 1 ]; then
 fi
 if [ "${AUDIO_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${TIMESTAMP_FAIL:-0}" = "1" ]; then FAIL=1; fi
+if [ "${GPS_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${CLOSED:-0}" -lt 1 ]; then
   echo "FAIL: no segment was finalised — camera or encoder produced no frames"
   # Attribute it: the run failed for zero segments, so the NOFRAME
@@ -841,7 +868,7 @@ if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${SOFT_PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
 
 {
-  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0} NOFRAME=${NOFRAME_FAIL:-0} STRIPE=${STRIPE_FAIL:-0}"
+  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} GPS=${GPS_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0} NOFRAME=${NOFRAME_FAIL:-0} STRIPE=${STRIPE_FAIL:-0}"
   echo "engines started: ${STARTED:-0}, segments closed: ${CLOSED:-0}, back segs: ${BACK_SEGS:-0}, front segs: ${FRONT_SEGS:-0}"
   echo "segment tracks: ${TRACKS:-none logged}"
   grep -h "timestamp overlay unavailable\|timestamp overlay: first bitmap received\|timestamp overlay stalled\|fresh RGBA encoder\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20

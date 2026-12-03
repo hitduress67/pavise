@@ -12,27 +12,37 @@ import java.util.Locale;
  * Renders the timestamp bitmap the Rust overlay holder samples in Stage 2.
  *
  * Java owns the text because it has Canvas/Paint and the Rust side has no
- * font rasteriser and no new dependency is allowed. The bitmap is fixed at
- * 640x48 and drawn once a second; Stage 2 scales it to the video size and
- * composites it in the bottom-left corner of each frame.
+ * font rasteriser and no new dependency is allowed. The bitmap is drawn
+ * once a second; Stage 2 scales it to the video size and composites it in
+ * the bottom-left corner of each frame.
  *
- * Stage 1 only: this class renders and hands the bitmap over. Nothing is
- * burned into the video until the EGL pass exists (see overlay.rs).
- * Format is local time, "2026-12-01 14:32:07" — unambiguous, sorts as text,
- * and matches the PAVISE_YYYYMMDD_HHMMSS segment filenames.
+ * Two sizes: 640x48 for the time alone, 640x96 when the GPS stamp is on
+ * and a fix has arrived — line 1 is the time plus the speed, line 2 the
+ * coordinates. Until the first fix lands the bitmap stays 48 tall, so the
+ * pill does not grow an empty half. Format is local time,
+ * "2026-12-01 14:32:07" — unambiguous, sorts as text, and matches the
+ * PAVISE_YYYYMMDD_HHMMSS segment filenames. Coordinates are 5 decimals,
+ * about a metre.
  */
 public final class TimestampOverlay {
     private static final int W = 640;
     private static final int H = 48;
+    private static final int H_GPS = 96;
 
     private static volatile boolean running = false;
+    private static volatile boolean gps = false;
     private static Thread worker;
 
     private TimestampOverlay() {}
 
     public static synchronized void start() {
+        start(false);
+    }
+
+    public static synchronized void start(boolean withGps) {
         if (running) return;
         running = true;
+        gps = withGps;
         worker = new Thread(() -> {
             SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
             Paint bg = new Paint();
@@ -42,9 +52,13 @@ public final class TimestampOverlay {
             text.setColor(0xFFFFFFFF);
             text.setTextSize(30f);
             text.setAntiAlias(true);
+            Paint small = new Paint();
+            small.setColor(0xFFFFFFFF);
+            small.setTextSize(24f);
+            small.setAntiAlias(true);
             while (running) {
                 try {
-                    render(fmt.format(new Date()), bg, text);
+                    render(fmt.format(new Date()), bg, text, small);
                 } catch (Throwable ignored) {
                 }
                 try {
@@ -60,18 +74,29 @@ public final class TimestampOverlay {
 
     public static synchronized void stop() {
         running = false;
+        gps = false;
         if (worker != null) worker.interrupt();
         worker = null;
     }
 
-    private static void render(String stamp, Paint bg, Paint text) {
-        Bitmap bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
+    private static void render(String stamp, Paint bg, Paint text, Paint small) {
+        GpsTracker.Fix fix = gps ? GpsTracker.latest() : null;
+        int h = (gps && fix != null) ? H_GPS : H;
+        Bitmap bmp = Bitmap.createBitmap(W, h, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(bmp);
-        c.drawRoundRect(new RectF(0, 0, W, H), 10, 10, bg);
-        c.drawText(stamp, 16, 34, text);
-        int[] argb = new int[W * H];
-        bmp.getPixels(argb, 0, W, 0, 0, W, H);
-        byte[] rgba = new byte[W * H * 4];
+        c.drawRoundRect(new RectF(0, 0, W, h), 10, 10, bg);
+        String line1 = stamp;
+        if (fix != null) {
+            line1 = stamp + "  ·  " + Math.round(fix.speedKmh) + " km/h";
+        }
+        c.drawText(line1, 16, 34, text);
+        if (fix != null) {
+            String line2 = String.format(Locale.US, "%.5f, %.5f", fix.lat, fix.lon);
+            c.drawText(line2, 16, 78, small);
+        }
+        int[] argb = new int[W * h];
+        bmp.getPixels(argb, 0, W, 0, 0, W, h);
+        byte[] rgba = new byte[W * h * 4];
         for (int i = 0; i < argb.length; i++) {
             int p = argb[i];
             rgba[i * 4] = (byte) ((p >> 16) & 0xFF);
@@ -80,6 +105,6 @@ public final class TimestampOverlay {
             rgba[i * 4 + 3] = (byte) ((p >> 24) & 0xFF);
         }
         bmp.recycle();
-        NativeBridge.nativeSetOverlay(W, H, rgba);
+        NativeBridge.nativeSetOverlay(W, h, rgba);
     }
 }

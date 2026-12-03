@@ -1025,12 +1025,16 @@ public class MainActivity extends Activity {
             String why = "";
             try {
                 ok = NativeBridge.nativeStart(recordingConfig().toString(), dir.getAbsolutePath());
-                if (ok && prefs.getBoolean("timestamp_overlay", false)) {
+                boolean gpsOn = prefs.getBoolean("gps_stamp", false);
+                if (ok && gpsOn) {
+                    GpsTracker.start(this);
+                }
+                if (ok && (prefs.getBoolean("timestamp_overlay", false) || gpsOn)) {
                     // The overlay bitmap is rendered by Java; the native
                     // compositor samples it once a second. Nothing ever
                     // called start() before, so no stamp was ever drawn
                     // even with the setting on (S23 FE, 2026-12-02).
-                    TimestampOverlay.start();
+                    TimestampOverlay.start(gpsOn);
                 }
                 if (!ok) {
                     why = NativeBridge.nativeStatus();
@@ -1060,6 +1064,7 @@ public class MainActivity extends Activity {
     private void stopInProcess() {
         inProcess = false;
         TimestampOverlay.stop();
+        GpsTracker.stop();
         new Thread(() -> {
             try {
                 NativeBridge.nativeStop();
