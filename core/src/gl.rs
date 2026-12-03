@@ -590,10 +590,15 @@ struct GlState {
     present_fn: Option<PresentationTimeFn>,
     width: i32,
     height: i32,
-    /// Last stamp taken from overlay::take(). Kept here because take() is
-    /// destructive — the bitmap is re-used every frame until Java sends a
-    /// new one (~once a second).
-    overlay: Option<overlay::OverlayBitmap>,
+    /// Last stamp from overlay::latest(). The handoff is shared, not
+    /// consumed: in `both` mode the two compositors sample the same slot,
+    /// and a destructive take() let them steal the bitmap from each
+    /// other, so each camera only saw every other bitmap and its stamp
+    /// froze ~2 s at a time (S23 FE, 2026-12-03). The bitmap is re-used
+    /// every frame until Java sends a new one (~once a second);
+    /// `Arc::ptr_eq` in pump_frame tells a fresh bitmap from the one
+    /// already uploaded.
+    overlay: Option<Arc<overlay::OverlayBitmap>>,
     overlay_dirty: bool,
     /// Logged once when the first stamp bitmap arrives from Java, so the
     /// log can prove the Java-to-Rust handoff happened.
@@ -1321,20 +1326,28 @@ fn pump_frame(env: &mut JNIEnv, state: &mut GlState) -> Result<(), String> {
         }
     };
 
-    // 2. Pick up a fresh stamp if Java rendered one.
-    if let Some(bm) = overlay::take() {
-        if !state.overlay_first_logged {
-            state.overlay_first_logged = true;
-            gl_log(
-                4,
-                &format!(
-                    "timestamp overlay: first bitmap received ({}x{})",
-                    bm.width, bm.height
-                ),
-            );
+    // 2. Pick up a fresh stamp if Java rendered one. latest() is shared,
+    // not consumed, so both compositors in `both` mode see every bitmap.
+    // Only a bitmap this compositor has not uploaded yet marks it dirty.
+    if let Some(bm) = overlay::latest() {
+        let is_new = match &state.overlay {
+            Some(cur) => !Arc::ptr_eq(cur, &bm),
+            None => true,
+        };
+        if is_new {
+            if !state.overlay_first_logged {
+                state.overlay_first_logged = true;
+                gl_log(
+                    4,
+                    &format!(
+                        "timestamp overlay: first bitmap received ({}x{})",
+                        bm.width, bm.height
+                    ),
+                );
+            }
+            state.overlay = Some(bm);
+            state.overlay_dirty = true;
         }
-        state.overlay = Some(bm);
-        state.overlay_dirty = true;
     }
 
     // 3. Nothing new to show.

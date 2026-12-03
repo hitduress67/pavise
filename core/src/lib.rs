@@ -51,6 +51,11 @@ mod audio;
 /// from CI (`build.yml` runs host tests).
 mod repair;
 
+/// Shared timestamp-bitmap slot. `std`-only like `repair`, so its unit
+/// tests run on the host — the both-mode freeze regression test lives
+/// here, not in android-gated `overlay`.
+mod overlay_slot;
+
 #[cfg(target_os = "android")]
 mod log;
 
