@@ -3,6 +3,60 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.15.0 — Play flavour, a stamp that actually burns in, and the S23 FE recording again
+
+Everything since 0.14.1, in the order it landed.
+
+**Added**
+
+- **Google Play flavour.** A second package, `com.pavise.dashcam.play`, built from the
+  same code with Play's rules applied: no update check and no Obtainium (the Play build
+  makes no network calls at all), the battery exemption requested from the system
+  settings list instead of a direct dialog, and `targetSdk 36`. Switching between the
+  GitHub and Play builds is a reinstall — the packages are separate by design, so each
+  keeps its own signing key. The Play build is published as a `.aab`, built in CI.
+- **GPS speed stamp (GitHub version only, opt-in).** Settings → GPS speed stamp burns
+  your speed and coordinates into the video next to the time, using GPS only while
+  recording. The Play version never asks for location: the permission and the
+  foreground-service location type are stripped from its build, and the build fails
+  loudly if either survives.
+
+**Fixed**
+
+- **Recording on the Galaxy S23 FE was broken, and CI was green anyway.** On main at
+  0.14.1+73ed9ac the rear camera was rejected six times per attempt and never recorded,
+  the first segment of each run closed at 0 kB, no timestamp appeared, and a killed
+  file could not be repaired — while the build and all four emulator legs passed. The
+  emulator has no Samsung camera HAL, so it cannot see this class of failure. Four
+  separate causes, all fixed:
+  - A dead preview surface stayed attached to the recording session, so the HAL
+    rejected it at validation.
+  - The compositor switched the encoder surface's producer mid-stream (YUV probe frames,
+    then RGBA), and Samsung's encoder latches its input format from the first buffers —
+    every frame came out as horizontal stripes with no camera image and no stamp.
+  - The 1 s UI tick released the preview every second and marked the recording session
+    dirty even when nothing changed, so the session rebuilt every ~1.2 s and the preview
+    froze on one frame.
+  - A killed file's `mdat` header claims more bytes than are on disk, so the repair
+    rejected it as corrupt instead of clamping it.
+- **The timestamp setting did nothing.** The overlay was rendered by Java but
+  `start()` was never called, so no bitmap ever reached the compositor. The stamp is
+  now burned into the video by the EGL pass, and the smoke test requires white stamp
+  pixels that change between frames instead of passing on the emulator's test pattern.
+- **The app froze after a kill and relaunch.** Opening the cameras and waiting for
+  their sessions ran on the UI thread, the preview stop was joined for up to 1.5 s on
+  every tick, and thumbnails were decoded on the UI thread — the tap on Stop recording
+  did nothing for 40 s and the system flagged the app as not responding. All three now
+  run off the UI thread.
+
+**Testing**
+
+- CI is green on main (build both flavours, emulator Record on Android 30/36 and
+  Install Play on Android 30/36). The GPS check passes on the emulator (a geo fix
+  arrives and is logged). What CI cannot prove, and this release does not claim: the
+  S23 FE paths — the stripe fix, the timestamp on a real camera image, and force-stop
+  repair still need a phone to confirm.
+
 ## 0.14.1 — how to get it, and how to keep it
 
 Obtainium was mentioned but never explained, which assumes everyone already has it.
