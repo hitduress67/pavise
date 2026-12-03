@@ -118,6 +118,7 @@ jobs:
             screenshot-*.png
             logcat-*.txt
             pavise-*.txt
+            anr-traces-*.txt
             ui.log
             smoke-result.txt
           if-no-files-found: warn

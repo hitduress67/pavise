@@ -52,6 +52,9 @@ state() {
 dump_logcat() {
   adb logcat -d > "logcat-$1.txt" 2>/dev/null || true
   adb logcat -d -s Pavise:V > "pavise-$1.txt" 2>/dev/null || true
+  # The main-thread stack behind an ANR lives here, not in logcat — pull it so
+  # the next input-dispatch timeout is diagnosable instead of a bare "ANR in".
+  adb pull /data/anr/traces.txt "anr-traces-$1.txt" >/dev/null 2>&1 || true
   echo "  saved logcat-$1.txt ($(wc -l < "logcat-$1.txt" 2>/dev/null || echo 0) lines)"
 }
 

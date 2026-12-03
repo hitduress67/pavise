@@ -62,6 +62,8 @@ public class MainActivity extends Activity {
     private boolean startRequested;
     private long startRequestedAt;
     private long lastPreviewAttempt;
+    /** A preview start is running on its background thread; don't launch another. */
+    private boolean previewStarting;
     private String previewError = "";
     /** Last-resort recording inside this Activity, when no foreground service will start. */
     private boolean inProcess;
@@ -346,59 +348,78 @@ public class MainActivity extends Activity {
     }
 
     /** Newest three clips, as frames, so the app opens on something recognisable. */
+    private boolean recentRefreshRunning;
     private void refreshRecent() {
-        if (recentStrip == null) {
+        if (recentStrip == null || recentRefreshRunning) {
             return;
         }
-        recentStrip.removeAllViews();
-        File dir = Storage.writeDir(this);
-        List<File> clips = new ArrayList<>();
-        File[] roots = new File[]{dir, new File(dir, "Saved")};
-        for (File folder : roots) {
-            File[] files = folder == null ? null : folder.listFiles();
-            if (files == null) {
-                continue;
-            }
-            for (File f : files) {
-                String n = f.getName().toLowerCase(Locale.US);
-                if (f.isFile() && n.endsWith(".mp4") && !n.endsWith(".part")) {
-                    clips.add(f);
+        recentRefreshRunning = true;
+        // Thumbnails come from MediaMetadataRetriever: disk reads plus a video
+        // frame decode per clip. On the UI thread that stalls input for seconds
+        // — right after a kill, while the repair sweep is still writing the very
+        // files being read (ANR in MainActivity, emulator 2026-12-02). Load them
+        // off the UI thread and only build the views once they are ready.
+        new Thread(() -> {
+            List<File> clips = new ArrayList<>();
+            File dir = Storage.writeDir(this);
+            File[] roots = new File[]{dir, new File(dir, "Saved")};
+            for (File folder : roots) {
+                File[] files = folder == null ? null : folder.listFiles();
+                if (files == null) {
+                    continue;
+                }
+                for (File f : files) {
+                    String n = f.getName().toLowerCase(Locale.US);
+                    if (f.isFile() && n.endsWith(".mp4") && !n.endsWith(".part")) {
+                        clips.add(f);
+                    }
                 }
             }
-        }
-        clips.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
-        int shown = 0;
-        for (final File f : clips) {
-            if (shown >= 4) {
-                break;
+            clips.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+            final List<Bitmap> frames = new ArrayList<>();
+            for (final File f : clips) {
+                if (frames.size() >= 4) {
+                    break;
+                }
+                Bitmap b;
+                try {
+                    b = Thumbs.get(this, f);
+                } catch (Throwable t) {
+                    continue;
+                }
+                if (b == null) {
+                    continue;
+                }
+                frames.add(b);
             }
-            Bitmap b;
-            try {
-                b = Thumbs.get(this, f);
-            } catch (Throwable t) {
-                continue;
-            }
-            if (b == null) {
-                continue;
-            }
-            ImageView iv = new ImageView(this);
-            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            iv.setImageBitmap(b);
-            iv.setBackground(Ui.round(Ui.SURF2, Ui.dp(this, 12)));
-            iv.setOnClickListener(v -> openRecordings());
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.dp(this, 104),
-                    Ui.dp(this, 59));
-            if (shown > 0) {
-                lp.leftMargin = Ui.dp(this, 8);
-            }
-            recentStrip.addView(iv, lp);
-            shown++;
-        }
-        if (shown == 0) {
-            TextView none = Ui.text(this, "No clips yet — press Start and the first batch "
-                    + "appears within a minute.", 10f, Ui.DIM);
-            recentStrip.addView(none);
-        }
+            ui.post(() -> {
+                recentRefreshRunning = false;
+                if (recentStrip == null || isFinishing()) {
+                    return;
+                }
+                recentStrip.removeAllViews();
+                int shown = 0;
+                for (Bitmap b : frames) {
+                    ImageView iv = new ImageView(this);
+                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    iv.setImageBitmap(b);
+                    iv.setBackground(Ui.round(Ui.SURF2, Ui.dp(this, 12)));
+                    iv.setOnClickListener(v -> openRecordings());
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.dp(this, 104),
+                            Ui.dp(this, 59));
+                    if (shown > 0) {
+                        lp.leftMargin = Ui.dp(this, 8);
+                    }
+                    recentStrip.addView(iv, lp);
+                    shown++;
+                }
+                if (shown == 0) {
+                    TextView none = Ui.text(this, "No clips yet — press Start and the first batch "
+                            + "appears within a minute.", 10f, Ui.DIM);
+                    recentStrip.addView(none);
+                }
+            });
+        }, "pavise-recent-thumbs").start();
     }
 
     /**
@@ -647,7 +668,7 @@ public class MainActivity extends Activity {
      * be two black rectangles until the user hits Start.
      */
     private void startPreviewEngine() {
-        if (previewOn || startRequested || DashcamService.isRunning || !resumed || !hasCamera()) {
+        if (previewOn || previewStarting || startRequested || DashcamService.isRunning || !resumed || !hasCamera()) {
             return;
         }
         // Recovery in progress: the service is trying to get the camera back, and a preview
@@ -664,10 +685,12 @@ public class MainActivity extends Activity {
         long now = System.currentTimeMillis();
         if (now - lastPreviewAttempt < 4000) return;   // don't hammer the camera
         lastPreviewAttempt = now;
+        previewStarting = true;
         if (soft) {
             startSoftPreviewEngine();
             return;
         }
+        final String cfgJson;
         try {
             JSONObject cfg = new JSONObject();
             cfg.put("mode", prefs.getString("mode", "back"));
@@ -679,13 +702,43 @@ public class MainActivity extends Activity {
             cfg.put("height", 720);
             cfg.put("bitrate", 8_000_000);
             cfg.put("fps", 30);
-            JSONObject r = new JSONObject(NativeBridge.nativeStartPreview(cfg.toString()));
-            previewOn = r.optBoolean("ok", false);
-            previewError = previewOn ? "" : r.optString("error", "preview failed");
+            cfgJson = cfg.toString();
         } catch (Throwable t) {
             previewOn = false;
             previewError = "preview: " + t;
+            return;
         }
+        // Recorder::start opens the cameras and waits for their sessions — seconds
+        // on a slow HAL, and longer when the recording service is opening the same
+        // cameras. On the UI thread that is an input-dispatch timeout: an ANR in
+        // MainActivity on the emulator (2026-12-02) left the tap on Stop recording
+        // doing nothing for 40 s after a kill + relaunch. Start it off the UI thread.
+        new Thread(() -> {
+            boolean ok = false;
+            String err = "";
+            try {
+                // Recording may have started while this thread was queued; the
+                // preview must not steal the cameras from the recorder.
+                if (DashcamService.isRunning || DashcamService.wantRecording
+                        || DashcamService.waiting || !resumed) {
+                    return;
+                }
+                JSONObject r = new JSONObject(NativeBridge.nativeStartPreview(cfgJson));
+                ok = r.optBoolean("ok", false);
+                err = ok ? "" : r.optString("error", "preview failed");
+            } catch (Throwable t) {
+                err = "preview: " + t;
+            } finally {
+                final boolean started = ok;
+                final String why = err;
+                ui.post(() -> {
+                    previewStarting = false;
+                    previewOn = started;
+                    previewError = why;
+                    render();
+                });
+            }
+        }, "pavise-preview-start").start();
     }
 
     /**
@@ -723,6 +776,7 @@ public class MainActivity extends Activity {
         });
         softPreview = sp;
         attachPreview(slot, sp.surface());
+        final String cfgJson;
         try {
             JSONObject cfg = new JSONObject();
             cfg.put("mode", prefs.getString("mode", "back"));
@@ -732,20 +786,48 @@ public class MainActivity extends Activity {
             cfg.put("height", 720);
             cfg.put("bitrate", 8_000_000);
             cfg.put("fps", 30);
-            JSONObject r = new JSONObject(NativeBridge.nativeStartPreview(cfg.toString()));
-            previewOn = r.optBoolean("ok", false);
-            previewError = previewOn ? "" : r.optString("error", "preview failed");
+            cfgJson = cfg.toString();
         } catch (Throwable t) {
+            previewStarting = false;
             previewOn = false;
             previewError = "preview: " + t;
+            render();
+            return;
         }
-        try {
-            PaviseLog.note("preview: on-screen path (ImageReader " + sp.width() + "x"
-                    + sp.height() + "), engine ok=" + previewOn);
-        } catch (Throwable ignored) {
-        }
-        schedulePreviewPixelCheck();
-        render();
+        // Same as the TextureView path: Recorder::start waits on the cameras,
+        // which on a slow HAL — and while the recording service is opening the
+        // same cameras — blocks the UI thread past the input-dispatch timeout
+        // (ANR in MainActivity, emulator 2026-12-02). Start it off the UI thread.
+        new Thread(() -> {
+            boolean ok = false;
+            String err = "";
+            try {
+                if (DashcamService.isRunning || DashcamService.wantRecording
+                        || DashcamService.waiting || !resumed) {
+                    return;
+                }
+                JSONObject r = new JSONObject(NativeBridge.nativeStartPreview(cfgJson));
+                ok = r.optBoolean("ok", false);
+                err = ok ? "" : r.optString("error", "preview failed");
+            } catch (Throwable t) {
+                err = "preview: " + t;
+            } finally {
+                final boolean started = ok;
+                final String why = err;
+                ui.post(() -> {
+                    previewStarting = false;
+                    previewOn = started;
+                    previewError = why;
+                    try {
+                        PaviseLog.note("preview: on-screen path (ImageReader " + sp.width() + "x"
+                                + sp.height() + "), engine ok=" + started);
+                    } catch (Throwable ignored) {
+                    }
+                    schedulePreviewPixelCheck();
+                    render();
+                });
+            }
+        }, "pavise-preview-start").start();
     }
 
     private void releaseSoftPreview() {
@@ -794,19 +876,17 @@ public class MainActivity extends Activity {
         // session feeds the on-screen preview while recording instead of
         // freezing it. It is released when a new soft preview starts or
         // the Activity is destroyed.
-        // Joining the engine's threads can take as long as closing the camera does. On the
-        // UI thread that is an input-dispatch timeout waiting to happen, so hand it off.
-        final Thread t = new Thread(() -> {
+        // The stop runs off the UI thread and is NOT joined here. Joining
+        // waited up to 1.5 s on the UI thread on every tick while recording,
+        // and the Start path already waits 350 ms before beginning recording
+        // while the recorder retries a busy camera — the join bought nothing
+        // and was an input-dispatch timeout waiting to happen.
+        new Thread(() -> {
             try {
                 NativeBridge.nativeStopPreview();
             } catch (Throwable ignored) {
             }
-        }, "pavise-preview-stop");
-        t.start();
-        try {
-            t.join(1500); // give it a moment when called from the Start path
-        } catch (InterruptedException ignored) {
-        }
+        }, "pavise-preview-stop").start();
     }
 
     private void applyPreviewVisibility() {
