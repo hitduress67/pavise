@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
@@ -12,6 +13,7 @@ import android.os.Looper;
 import android.view.Gravity;
 import android.view.Surface;
 import android.graphics.Bitmap;
+import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
 import android.view.TextureView;
 import android.view.View;
@@ -42,6 +44,8 @@ public class MainActivity extends Activity {
     private LinearLayout setupCard;
     private View dot;
     private LinearLayout previewRow, recentStrip;
+    /** LayoutParams of the two preview boxes, so rotation can resize them. */
+    private LinearLayout.LayoutParams previewLeftLp, previewRightLp;
     private TextView recTile, clipsTile, freeTile, camsLabel;
     private TextureView previewBack, previewFront;
     /** Wrappers: a TextureView cannot carry a background, so the placeholder colour lives here. */
@@ -164,13 +168,15 @@ public class MainActivity extends Activity {
         View frontBox = makePreview(1);
 
         LinearLayout.LayoutParams left =
-                new LinearLayout.LayoutParams(0, Ui.dp(this, 172), 1f);
+                new LinearLayout.LayoutParams(0, previewBoxHeightPx(), 1f);
         left.rightMargin = Ui.dp(this, 4);
         previewRow.addView(backBox, left);
+        previewLeftLp = left;
         LinearLayout.LayoutParams right =
-                new LinearLayout.LayoutParams(0, Ui.dp(this, 172), 1f);
+                new LinearLayout.LayoutParams(0, previewBoxHeightPx(), 1f);
         right.leftMargin = Ui.dp(this, 4);
         previewRow.addView(frontBox, right);
+        previewRightLp = right;
         root.addView(previewRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -459,11 +465,13 @@ public class MainActivity extends Activity {
                 attachPreview(slot, new Surface(st));
                 startPreviewEngine();
                 schedulePreviewPixelCheck();
+                applyPreviewTransform(v);
             }
 
             @Override
             public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
                 st.setDefaultBufferSize(1280, 720);
+                applyPreviewTransform(v);
             }
 
             @Override
@@ -907,6 +915,68 @@ public class MainActivity extends Activity {
         }
         if (!back) attachPreview(0, null);
         if (!front) attachPreview(1, null);
+        // A box that just became visible needs its aspect transform; a hidden
+        // one has no size to transform against.
+        applyPreviewTransforms();
+    }
+
+    /**
+     * The preview boxes are fixed-height in portrait. In landscape the screen is
+     * short and wide, so the boxes grow to 60% of the screen height (capped at
+     * 240dp) — at that size the two side-by-side boxes stay close to the 16:9
+     * camera image instead of a letterbox strip.
+     */
+    private int previewBoxHeightPx() {
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        int screenHdp = Math.round(dm.heightPixels / dm.density);
+        boolean landscape = getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE;
+        return Ui.dp(this, landscape ? Math.min(240, Math.round(screenHdp * 0.6f)) : 172);
+    }
+
+    private void layoutPreviewBoxes() {
+        int h = previewBoxHeightPx();
+        if (previewLeftLp != null) previewLeftLp.height = h;
+        if (previewRightLp != null) previewRightLp.height = h;
+        if (previewRow != null) previewRow.requestLayout();
+    }
+
+    /**
+     * A TextureView stretches its buffer to fill the view by default, so the
+     * 1280x720 camera image was squeezed into the near-square preview boxes.
+     * Centre-crop instead: scale to cover the view, centred, so the picture
+     * keeps its shape in portrait and in landscape.
+     */
+    private void applyPreviewTransform(TextureView v) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return;
+        int vw = v.getWidth(), vh = v.getHeight();
+        if (vw <= 0 || vh <= 0) {
+            // Not laid out yet — retry once it has a size. A detached view
+            // gets its transform from the surface listener when it appears.
+            if (v.isAttachedToWindow()) v.post(() -> applyPreviewTransform(v));
+            return;
+        }
+        float s = Math.max(vw / 1280f, vh / 720f);
+        Matrix m = new Matrix();
+        m.setScale(s, s);
+        m.postTranslate((vw - 1280f * s) / 2f, (vh - 720f * s) / 2f);
+        v.setTransform(m);
+    }
+
+    private void applyPreviewTransforms() {
+        applyPreviewTransform(previewBack);
+        applyPreviewTransform(previewFront);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // The activity is not destroyed on rotation (configChanges in the
+        // manifest): the preview engine and any recording keep running, and
+        // only the layout adapts. The transform needs the new sizes, so it
+        // runs after this layout pass.
+        layoutPreviewBoxes();
+        if (previewRow != null) previewRow.post(this::applyPreviewTransforms);
     }
 
     private void requestPerms() {

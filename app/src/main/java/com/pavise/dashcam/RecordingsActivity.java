@@ -230,9 +230,23 @@ public class RecordingsActivity extends Activity {
 
     private void play(File f) {
         try {
+            // Hand the player the whole list, newest first, so it can step
+            // to the previous/next clip instead of playing one file blind.
+            List<File> files = clips();
+            String[] paths = new String[files.size()];
+            String[] titles = new String[files.size()];
+            int at = 0;
+            for (int i = 0; i < files.size(); i++) {
+                paths[i] = files.get(i).getAbsolutePath();
+                titles[i] = when(files.get(i));
+                if (files.get(i).equals(f)) at = i;
+            }
             startActivity(new Intent(this, PlayerActivity.class)
                     .setData(RecordingProvider.uriFor(f))
-                    .putExtra(PlayerActivity.EXTRA_TITLE, when(f)));
+                    .putExtra(PlayerActivity.EXTRA_TITLE, when(f))
+                    .putExtra(PlayerActivity.EXTRA_CLIPS, paths)
+                    .putExtra(PlayerActivity.EXTRA_TITLES, titles)
+                    .putExtra(PlayerActivity.EXTRA_INDEX, at));
         } catch (Throwable t) {
             Toast.makeText(this, "Cannot open this clip", Toast.LENGTH_SHORT).show();
         }
