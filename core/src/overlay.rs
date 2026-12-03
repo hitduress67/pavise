@@ -21,8 +21,9 @@ use jni::objects::{JByteArray, JClass};
 use jni::sys::{jbyteArray, jint};
 use jni::JNIEnv;
 
-/// Latest timestamp bitmap, RGBA, row-major. Rendered by Java at 640x48;
-/// Stage 2 scales it to the video size.
+/// Latest timestamp bitmap, RGBA, row-major. Rendered by Java at 640x48,
+/// or 640x96 with the GPS stamp (time + speed on line 1, coordinates on
+/// line 2); Stage 2 scales it to the video size.
 pub struct OverlayBitmap {
     pub width: i32,
     pub height: i32,

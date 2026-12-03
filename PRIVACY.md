@@ -21,8 +21,10 @@ app collects, what it stores, and what leaves the device.
 - No analytics, no crash reporting, no advertising.
 - No account, no sign-in, no cloud sync, no backup to a server.
 - No background network. The app makes no network requests on its own.
-- No location tracking. The app does not request location permission
-  and does not record GPS or speed.
+- No location tracking by default. The app does not request location
+  permission unless you turn on the GPS speed stamp (GitHub version only,
+  see below), and it never records GPS or speed otherwise. The Play version
+  never requests location at all.
 
 ## Permissions, and why each is needed
 
@@ -30,6 +32,7 @@ app collects, what it stores, and what leaves the device.
 |---|---|
 | Camera | Recording video. |
 | Microphone | Recording audio alongside the video. |
+| Location (GitHub version only, optional) | The GPS speed stamp, off by default. When you turn it on in Settings, the app reads GPS while recording and burns your speed and coordinates into the video next to the time. The Play version does not request this permission. |
 | Notifications | The persistent recording notification and recording alerts. |
 | Battery optimisation exemption | Keeping the loop running in the background overnight. Requested once, with the reason, and can be declined. In the Play build the exemption is granted from the system battery settings list instead of a one-tap request. |
 | Internet | GitHub build only: the Check for updates action, only when you tap it. It asks the GitHub releases API for the latest version. The Play build does not request this permission and makes no network calls. |
@@ -37,6 +40,18 @@ app collects, what it stores, and what leaves the device.
 Pavise does not request storage permission. It writes to its own storage
 and to folders you pick yourself, and it shares clips through its own
 content provider.
+
+## Location, in full
+
+The GPS speed stamp is off by default and exists only in the GitHub
+version. When you turn it on, the app asks for location permission once,
+reads GPS only while recording, and burns your speed and coordinates into
+the video you record — that is the only place the location goes. It is
+never sent anywhere, never stored in a separate file, and never read when
+you are not recording. No background location is requested: the recording
+service declares the location type, so access while recording is
+foreground access. Turning the stamp off stops all location use. The Play
+version declares no location permission and has no location code path.
 
 ## Network, in full
 

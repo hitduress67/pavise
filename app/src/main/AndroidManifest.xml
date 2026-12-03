@@ -10,6 +10,13 @@
     <!-- Only for the update check in Settings; nothing else leaves the device. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- GPS speed stamp (GitHub only, opt-in): the Play flavour strips both
+         permissions and the location service type in make-manifest.py, and
+         fails loudly if either survives. No background location is ever
+         requested — the service declares the location type, so access while
+         recording is foreground access. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
@@ -21,6 +28,10 @@
     <uses-feature android:name="android.hardware.camera" android:required="true" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <!-- GPS is optional: the speed stamp is opt-in, and the app must install
+         on devices without a GPS receiver. Without this, the location
+         permissions imply android.hardware.location as required. -->
+    <uses-feature android:name="android.hardware.location" android:required="false" />
 
     <!-- Predictive back (API 33+): nothing in the app overrides onBackPressed(), so
          the system gesture just finishes the foreground activity. API 35+ enables this
@@ -118,7 +129,7 @@
             android:name=".DashcamService"
             android:exported="false"
             android:stopWithTask="false"
-            android:foregroundServiceType="camera|microphone" />
+            android:foregroundServiceType="camera|microphone|location" />
 
         <!-- Quick Settings tile: start/stop without opening the app. The
              tile is a system component, so it needs BIND_QUICK_SETTINGS_TILE
