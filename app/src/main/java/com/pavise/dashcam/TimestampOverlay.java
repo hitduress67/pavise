@@ -62,7 +62,14 @@ public final class TimestampOverlay {
                 } catch (Throwable ignored) {
                 }
                 try {
-                    Thread.sleep(1000);
+                    // Sleep until the next wall-clock second boundary, not
+                    // a fixed 1000 ms: render + sleep(1000) ran long by
+                    // the render time on every iteration, so the stamp
+                    // drifted behind wall clock (~1 s per 100 s). Aligned
+                    // to the boundary the stamp ticks exactly once a
+                    // second and shows the second that just started.
+                    long now = System.currentTimeMillis();
+                    Thread.sleep(1000 - (now % 1000));
                 } catch (InterruptedException e) {
                     break;
                 }
