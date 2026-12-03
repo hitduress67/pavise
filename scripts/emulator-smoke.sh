@@ -348,6 +348,44 @@ adb exec-out screencap -p > screenshot-2-recording.png
 state "20 s after the tap"
 dump_logcat recording
 
+say "rotate to landscape mid-recording — the recording must survive it"
+# The activity handles rotation itself (configChanges): no destroy, no
+# engine restart, no service interruption. The proof is the absence of a
+# second "engine start" line and MainActivity still being the resumed
+# activity. If the emulator ignores the rotation setting, this is a WARN,
+# not a pass. Rotate back before the stop step so the tap coordinates the
+# rest of the run uses stay valid.
+ENGINE_STARTS_BEFORE=$(adb logcat -d -s Pavise 2>/dev/null | grep -c "engine start" || true)
+adb shell settings put system accelerometer_rotation 0 >/dev/null 2>&1 || true
+adb shell settings put system user_rotation 1 >/dev/null 2>&1 || true
+sleep 5
+ROT_DIM=$(adb shell wm size | tr -d '\r' | awk -F'[: x]+' 'END{print $(NF-1)"x"$NF}')
+ROT_W=${ROT_DIM%x*}
+ROT_H=${ROT_DIM#*x}
+if [ "$ROT_W" -gt "$ROT_H" ]; then
+  echo "  display is landscape now ($ROT_DIM)"
+  adb exec-out screencap -p > screenshot-2b-landscape.png
+  sleep 8
+  ENGINE_STARTS_AFTER=$(adb logcat -d -s Pavise 2>/dev/null | grep -c "engine start" || true)
+  if [ "$ENGINE_STARTS_AFTER" != "$ENGINE_STARTS_BEFORE" ]; then
+    echo "FAIL: the engine restarted on rotation ($ENGINE_STARTS_BEFORE -> $ENGINE_STARTS_AFTER engine starts)"
+    ROTATION_FAIL=1
+  else
+    echo "PASS: recording survived the rotation (no engine restart)"
+  fi
+  TOP=$(adb shell dumpsys activity activities 2>/dev/null | grep -m1 -E "mResumedActivity|topResumedActivity" | tr -d '\r' || true)
+  echo "  resumed: $TOP"
+  case "$TOP" in
+    *MainActivity*) echo "  MainActivity still resumed after rotation" ;;
+    *) echo "FAIL: MainActivity is not the resumed activity after rotation"; ROTATION_FAIL=1 ;;
+  esac
+else
+  echo "  WARN: the emulator did not rotate ($ROT_DIM) — rotation check skipped, not a pass"
+fi
+adb shell settings put system user_rotation 0 >/dev/null 2>&1 || true
+adb shell settings put system accelerometer_rotation 1 >/dev/null 2>&1 || true
+sleep 3
+
 say "let the loop close a batch (batch is 60 s; the engine may spend up to ~32 s probing sizes/templates)"
 sleep 90
 adb shell ls -l "$DIR" 2>/dev/null || adb shell su 0 ls -l "$DIR" 2>/dev/null || echo "  (shell cannot list $DIR)"
@@ -644,6 +682,7 @@ fi
 if [ "${AUDIO_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${TIMESTAMP_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${GPS_FAIL:-0}" = "1" ]; then FAIL=1; fi
+if [ "${ROTATION_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${CLOSED:-0}" -lt 1 ]; then
   echo "FAIL: no segment was finalised — camera or encoder produced no frames"
   # Attribute it: the run failed for zero segments, so the NOFRAME
@@ -868,7 +907,7 @@ if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${SOFT_PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
 
 {
-  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} GPS=${GPS_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0} NOFRAME=${NOFRAME_FAIL:-0} STRIPE=${STRIPE_FAIL:-0}"
+  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} GPS=${GPS_FAIL:-0} ROTATION=${ROTATION_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0} NOFRAME=${NOFRAME_FAIL:-0} STRIPE=${STRIPE_FAIL:-0}"
   echo "engines started: ${STARTED:-0}, segments closed: ${CLOSED:-0}, back segs: ${BACK_SEGS:-0}, front segs: ${FRONT_SEGS:-0}"
   echo "segment tracks: ${TRACKS:-none logged}"
   grep -h "timestamp overlay unavailable\|timestamp overlay: first bitmap received\|timestamp overlay stalled\|fresh RGBA encoder\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20
