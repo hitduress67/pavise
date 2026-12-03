@@ -759,9 +759,12 @@ impl GlCompositor {
         })?
     }
 
-    /// Detach the current segment's encoder surface. Call after the
-    /// encoder for the segment has stopped and before its input surface is
-    /// released. A no-op if no surface is attached.
+    /// Detach the current segment's encoder surface. Call BEFORE the
+    /// encoder stops and before its input surface is released: stopping
+    /// the encoder disconnects its input surface, and the render thread
+    /// swapping into it after that fails BAD_MATCH on every frame until
+    /// detach (S23 FE 0.15.0, 2026-12-03). A no-op if no surface is
+    /// attached.
     pub fn detach_window(&self) -> Result<(), String> {
         let (ack_tx, ack_rx) = channel::<Result<(), String>>();
         self.tx

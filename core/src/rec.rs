@@ -1698,18 +1698,19 @@ impl Session {
     }
 
     unsafe fn start_repeating(&mut self) -> i32 {
-        // Waiting for onReady is not politeness: setRepeatingRequest on an unconfigured
-        // session returns INVALID_OPERATION on real hardware and the recording never
-        // starts, while the emulator HAL accepts it. Retry anyway, because a loaded
-        // device can take a moment longer than the wait above.
-        // Short wait only: some HALs never report ready but configure fine, and waiting
-        // longer just delays the first frame. The retry loop below is the real safety net.
-        let ready = self.wait_ready(600);
-        if !ready {
-            log::info("capture session reported no ready callback — starting anyway");
-        }
+        // Try the request first and only wait when the HAL says it is not
+        // ready yet. Some HALs never report ready but configure fine, and
+        // the old 600 ms upfront wait made every session build — probe,
+        // compositor rebuild, preview engine — sit still for over half a
+        // second while the user watched a frozen preview (S23 FE,
+        // 2026-12-03: the start handover froze twice, once per build).
+        // A setRepeatingRequest on an unconfigured session returns
+        // INVALID_OPERATION on real hardware, and the retry loop below is
+        // the safety net for a slow HAL: six attempts, 400 ms apart,
+        // cover the same ~2 s a slow configure needs as the old
+        // 600 ms + 4x400 ms did.
         let mut last = 0;
-        for attempt in 0..5 {
+        for attempt in 0..6 {
             let mut seq: i32 = 0;
             last = ACameraCaptureSession_setRepeatingRequest(
                 self.session,
@@ -1733,7 +1734,9 @@ impl Session {
             if camera_lost(self.slot) {
                 return last;
             }
-            self.wait_ready(400);
+            if !self.wait_ready(400) && attempt == 0 {
+                log::info("capture session reported no ready callback — retrying anyway");
+            }
         }
         last
     }
@@ -2700,6 +2703,33 @@ unsafe fn run_camera(
         if let Some(m) = mic.as_mut() {
             m.close();
         }
+        // --- teardown, in dependency order ------------------------------
+        // 1. Stop the camera session first: no new frames reach the
+        //    compositor's SurfaceTexture.
+        sess.close();
+        // Session close is asynchronous: closing the device while onClosed is
+        // still pending can wedge ACameraDevice_close (the callback needs this
+        // thread's looper, which nobody polls once we block in the close) and
+        // with it the supervisor's nativeStop, which joins this thread — the
+        // engine then never restarts after a kill (API 30 emulator, 2026-12-02:
+        // RESUME failed with no second engine start). A bounded wait is enough;
+        // onClosed normally arrives in milliseconds.
+        let _ = sess.wait_closed(1000);
+        // 2. Detach the encoder surface and stop the render thread BEFORE
+        //    the encoder stops. AMediaCodec_stop disconnects the encoder's
+        //    input surface, and a render thread still swapping into it
+        //    fails BAD_MATCH on every frame until detach (S23 FE 0.15.0,
+        //    2026-12-03: eglSwapBuffers 0x300d 1..7 in a row after the
+        //    segments closed, plus a knock-on GL 0x0502 surfaced at the
+        //    next overlay upload). Detaching first leaves nothing to swap.
+        //    Detach-while-encoder-running is the existing pattern: the
+        //    mid-recording GL-error and stall-fallback paths do the same
+        //    before rebuilding the session on the live encoder.
+        if let Some(mut g) = compositor.take() {
+            let _ = g.detach_window();
+            g.stop();
+        }
+        // 3. Now stop the encoder and drain its last output into the segment.
         AMediaCodec_stop(codec);
         pump_video(codec, &mut vfmt, std::ptr::null_mut(), &mut seg, cfg, dir, tag, stats, 0, false);
         if let Some(s) = seg.take() {
@@ -2708,23 +2738,6 @@ unsafe fn run_camera(
         sweep(dir, cfg.keep_segments(), tag, cfg.max_age_days);
     }
 
-    // --- teardown (reverse of setup) -----------------------------------
-    sess.close();
-    // Session close is asynchronous: closing the device while onClosed is
-    // still pending can wedge ACameraDevice_close (the callback needs this
-    // thread's looper, which nobody polls once we block in the close) and
-    // with it the supervisor's nativeStop, which joins this thread — the
-    // engine then never restarts after a kill (API 30 emulator, 2026-12-02:
-    // RESUME failed with no second engine start). A bounded wait is enough;
-    // onClosed normally arrives in milliseconds.
-    let _ = sess.wait_closed(1000);
-    // Stage 2: detach the encoder surface from the GL compositor and stop
-    // the render thread before the surface is released. Dropping the
-    // compositor also releases its camera window.
-    if let Some(mut g) = compositor.take() {
-        let _ = g.detach_window();
-        g.stop();
-    }
     ANativeWindow_release(surface);
     AMediaCodec_delete(codec);
     ACameraDevice_close(dev);
