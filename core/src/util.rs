@@ -322,6 +322,37 @@ pub fn snapshot(dir: &Path, minutes: u32, tag: &str, now: u64) -> Vec<PathBuf> {
     moved
 }
 
+/// What a rotation-sized PTS span means for a segment.
+///
+/// A genuine rotation happens after a segment's worth of video: ~1800 frames
+/// and ~60 s of wall time for a 60 s segment. A span that large in a segment
+/// with a handful of frames and a fraction of a second of wall age is the
+/// clock-base change across the compositor switch, not a rotation: the
+/// segment opened on a warm-up frame the encoder stamped with its own
+/// arrival-time clock before the first camera-timestamped composited frame
+/// arrived (S23 FE, 2026-12-04: 107,338,309,947 us over 2 frames in 0.3 s
+/// wall, front camera, timestamp on). Closing that stub finalises a 2-frame
+/// file as the run's first segment; discarding it and reopening on the
+/// jumping frame loses only a black warm-up frame.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RotationKind {
+    /// Close this segment and open the next: a real segment's worth of video,
+    /// or a jump minutes into a run (a clock change mid-run rotates, it does
+    /// not throw real video away).
+    Rotate,
+    /// Throw this young stub away without finalising it and open a fresh
+    /// segment on the jumping frame: a clock-base change at the start.
+    DiscardYoung,
+}
+
+pub fn rotation_kind(frames: u64, wall_age: Duration, span_us: i64, seg_us: i64) -> RotationKind {
+    if span_us >= seg_us && frames < 90 && wall_age < Duration::from_secs(5) {
+        RotationKind::DiscardYoung
+    } else {
+        RotationKind::Rotate
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,6 +605,55 @@ mod tests {
             took >= Duration::from_millis(900) && took < Duration::from_secs(10),
             "bounded join must return after ~1s, took {:?}",
             took
+        );
+    }
+
+    #[test]
+    fn rotation_kind_discards_young_stub_on_clock_base_change() {
+        // S23 FE, 2026-12-04, timestamp on: 107,338,309,947 us over 2 frames
+        // in 0.3 s wall on the front camera — the compositor-switch jump.
+        assert_eq!(
+            rotation_kind(2, Duration::from_millis(300), 107_338_309_947, 60_000_000),
+            RotationKind::DiscardYoung
+        );
+    }
+
+    #[test]
+    fn rotation_kind_rotates_genuine_segment() {
+        // A full 60 s segment: ~1800 frames, ~60 s wall, span of a segment.
+        assert_eq!(
+            rotation_kind(1800, Duration::from_secs(60), 60_000_000, 60_000_000),
+            RotationKind::Rotate
+        );
+    }
+
+    #[test]
+    fn rotation_kind_rotates_old_segment_on_huge_jump() {
+        // The same jump minutes into a run is a clock change mid-run: rotate
+        // and keep the real video, do not discard it.
+        assert_eq!(
+            rotation_kind(9000, Duration::from_secs(300), 107_338_309_947, 60_000_000),
+            RotationKind::Rotate
+        );
+    }
+
+    #[test]
+    fn rotation_kind_needs_both_youth_bounds() {
+        // 90 frames is a real (if short) piece of video; 5 s of wall age is
+        // a segment that has been open a while. Either bound alone must not
+        // discard.
+        assert_eq!(
+            rotation_kind(90, Duration::from_millis(300), 107_338_309_947, 60_000_000),
+            RotationKind::Rotate
+        );
+        assert_eq!(
+            rotation_kind(2, Duration::from_secs(5), 107_338_309_947, 60_000_000),
+            RotationKind::Rotate
+        );
+        // A small span is no rotation at all.
+        assert_eq!(
+            rotation_kind(2, Duration::from_millis(300), 1_000_000, 60_000_000),
+            RotationKind::Rotate
         );
     }
 

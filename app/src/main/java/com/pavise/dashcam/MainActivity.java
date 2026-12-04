@@ -44,6 +44,11 @@ public class MainActivity extends Activity {
     private LinearLayout setupCard;
     private View dot;
     private LinearLayout previewRow, recentStrip;
+    /** LIVE VIEW label row; hidden in landscape so the picture keeps the height. */
+    private LinearLayout liveRow;
+    /** The page ScrollView; its measured height minus padding is the viewport
+     *  the preview boxes are budgeted against (see layoutPreviewBoxes). */
+    private ScrollView scrollView;
     /** LayoutParams of the two preview boxes, so rotation can resize them. */
     private LinearLayout.LayoutParams previewLeftLp, previewRightLp;
     private TextView recTile, clipsTile, freeTile, camsLabel;
@@ -114,6 +119,7 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Ui.BG);
         scroll.setFillViewport(true);
+        scrollView = scroll;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -146,7 +152,7 @@ public class MainActivity extends Activity {
         root.addView(header);
 
         // ---- live view label
-        LinearLayout liveRow = new LinearLayout(this);
+        liveRow = new LinearLayout(this);
         liveRow.setOrientation(LinearLayout.HORIZONTAL);
         liveRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView liveLabel = Ui.text(this, "LIVE VIEW", 9f, Ui.DIM);
@@ -178,6 +184,11 @@ public class MainActivity extends Activity {
         root.addView(previewRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         layoutPreviewBoxes();
+        // The first call above runs before layout, on the DisplayMetrics
+        // fallback; re-run once measured so the budget uses the real
+        // viewport (insets included). The change cache makes it a no-op
+        // unless the geometry actually differs.
+        previewRow.post(this::layoutPreviewBoxes);
 
         // ---- state line: dot, word, timer
         LinearLayout status = new LinearLayout(this);
@@ -554,6 +565,23 @@ public class MainActivity extends Activity {
     private final Runnable pixelCheck = new Runnable() {
         @Override
         public void run() {
+            // A flat reading during a recording start/stop handover — or
+            // while recording, when the preview engine is stopped and the
+            // recording session owns the cameras — is an empty surface, not
+            // a broken one. The handover leaves the TextureView with no new
+            // frames for seconds (preview engine stop, probe, compositor
+            // switch, session rebuild), so counting those samples flips the
+            // preview to the on-screen path and restarts the engine for
+            // nothing (S23 FE, 2026-12-04). Wait it out instead: reset the
+            // count and retry, bounded like the not-ready path.
+            if (isRecording() || startRequested || previewStarting
+                    || DashcamService.wantRecording) {
+                flatSamples = 0;
+                if (++pixelTries < 6) {
+                    ui.postDelayed(this, 2000);
+                }
+                return;
+            }
             String report = previewPixelReport();
             if (report == null) {
                 // The view is not ready yet; that is not a verdict.
@@ -567,8 +595,16 @@ public class MainActivity extends Activity {
             if (flat) {
                 flatSamples++;
                 if (flatSamples >= 3) {
+                    // Only switch when the preview engine is actually up:
+                    // a flat surface with no engine running means the
+                    // engine has not delivered a frame yet (starting up,
+                    // or just stopped for a handover), not that the
+                    // surface is broken — and the tick will retry the
+                    // start. Switching then changes the preview for
+                    // nothing and restarts the engine (S23 FE, 2026-12-04).
                     if (!useSoftPreview
-                            && "auto".equals(prefs.getString("preview_mode", "auto"))) {
+                            && "auto".equals(prefs.getString("preview_mode", "auto"))
+                            && previewOn) {
                         // The camera works, the surface does not reach the screen. Paint the
                         // frames instead of waiting for a fix the user cannot make.
                         useSoftPreview = true;
@@ -877,6 +913,11 @@ public class MainActivity extends Activity {
             return;
         }
         previewOn = false;
+        // Flat samples taken before the stop belong to the old engine: a
+        // handover leaves the view with no new frames for seconds, and those
+        // stale samples must not combine with post-handover ones to flip the
+        // preview path (S23 FE, 2026-12-04).
+        flatSamples = 0;
         // The 4 s start throttle must not punish a deliberate stop: this
         // engine was running fine and was stopped so recording could take
         // the cameras. Without the reset, stopping a short recording
@@ -942,42 +983,88 @@ public class MainActivity extends Activity {
     private boolean lastPreviewStacked, lastPreviewNarrow, lastPreviewLandscape;
 
     /**
-     * Size the preview boxes to the camera image instead of fixing their
-     * height. A fixed height with a centre-crop transform threw the picture
-     * away: 40% of the width in portrait both-mode, 19% of the height in
-     * portrait single-mode, 50% of the height in landscape single-mode
-     * (numbers in hidden_files/visual-fix-diagnosis-2026-12-04.md).
+     * Size the preview boxes to the camera image AND to the space the screen
+     * actually has. A fixed height with a centre-crop transform threw the
+     * picture away: 40% of the width in portrait both-mode, 19% of the height
+     * in portrait single-mode, 50% of the height in landscape single-mode
+     * (numbers in hidden_files/visual-fix-diagnosis-2026-12-04.md). PR #24
+     * fixed the aspect; this fixes the fit: sizing from the width alone
+     * pushed the Start button ~140 dp below the fold in both landscape modes
+     * (S23 FE, 2026-12-04), because a 423 dp-wide box is 238 dp tall in a
+     * 325 dp viewport.
+     *
+     * <p>The boxes are budgeted against the measured viewport — the
+     * ScrollView's height minus its padding, which already includes the
+     * system-bars insets (edgeToEdge) — minus the chrome that has to stay
+     * visible without scrolling. When the budget binds, the boxes narrow
+     * (keeping 16:9) and centre instead of overflowing. In landscape the
+     * viewport is ~325 dp tall, so the label rows (LIVE VIEW, subText) are
+     * hidden and their height goes to the picture instead; a 97 dp-tall
+     * preview with the labels kept would be unreadable.
      *
      * <ul>
      * <li>Portrait, both cameras: stack the boxes full-width. Two 16:9 boxes
      * side by side would be 103dp strips — correct but unreadable as a live
      * view. The page scrolls and the Start button stays above the fold.</li>
      * <li>Portrait, one camera: one full-width 16:9 box.</li>
-     * <li>Landscape, both cameras: side by side, height from the width.</li>
-     * <li>Landscape, one camera: a full-width 16:9 box would be taller than
-     * the screen, so the height is capped at 240dp and the box is narrowed
-     * to 16:9 and centred in the row.</li>
+     * <li>Landscape, both cameras: side by side, height from the budget.</li>
+     * <li>Landscape, one camera: height from the budget, narrowed to 16:9
+     * and centred in the row.</li>
      * </ul>
      */
     private void layoutPreviewBoxes() {
         if (previewRow == null || previewLeftLp == null || previewRightLp == null) return;
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
         int screenW = dm.widthPixels, screenH = dm.heightPixels;
-        int rowW = screenW - 2 * Ui.dp(this, Ui.MARGIN);
-        int gapPx = Ui.dp(this, 8);
         boolean landscape = isLandscape();
         boolean both = bothPreviewsVisible();
         boolean stacked = !landscape && both;
+
+        // Label rows are not controls: hide them in landscape so the picture
+        // keeps the height. Restored in portrait.
+        if (liveRow != null) liveRow.setVisibility(landscape ? View.GONE : View.VISIBLE);
+        if (subText != null) subText.setVisibility(landscape ? View.GONE : View.VISIBLE);
+
+        // Row width and viewport height from the measured ScrollView when it
+        // has been laid out (its padding already includes the system-bars
+        // insets); before first layout fall back to the display size minus
+        // the page padding and ~44 dp of bars, and the post-layout re-run
+        // corrects it.
+        int rowW, viewportH;
+        if (scrollView != null && scrollView.getWidth() > 0 && scrollView.getHeight() > 0) {
+            rowW = scrollView.getWidth() - scrollView.getPaddingLeft()
+                    - scrollView.getPaddingRight();
+            viewportH = scrollView.getHeight() - scrollView.getPaddingTop()
+                    - scrollView.getPaddingBottom();
+        } else {
+            rowW = screenW - 2 * Ui.dp(this, Ui.MARGIN);
+            viewportH = screenH - Ui.dp(this, 20 + 26 + 44);
+        }
+        int gapPx = Ui.dp(this, 8);
+
+        // Fixed chrome that must stay visible without scrolling (dp). Each is
+        // the view's fixed height + its margins from build(): header 48 (link
+        // touch height), status 14+29 (22sp timer), Start 16+64, liveRow
+        // 16+12+8, subText 6+15, quick 10+51, tiles 14+59. In landscape the
+        // quick buttons and tiles scroll — the viewport is too short for them
+        // as well as the picture — but Start must not.
+        int mustFit = Ui.dp(this, 48 + 43 + 80); // header + status + Start
+        if (!landscape) {
+            mustFit += Ui.dp(this, 36 + 21 + 61 + 73); // liveRow + subText + quick + tiles
+        }
+        int maxPreviewH = Math.max(0, viewportH - mustFit);
+        int boxCapH = stacked ? Math.max(0, (maxPreviewH - gapPx) / 2) : maxPreviewH;
+        // A viewport that cannot fit the chrome at all must not collapse the
+        // picture to nothing: keep a visible preview and let the page scroll.
+        boxCapH = Math.max(boxCapH, Ui.dp(this, 96));
+
         int boxW = (both && !stacked) ? (rowW - gapPx) / 2 : rowW;
         int boxH = Math.round(boxW / PREVIEW_ASPECT);
         boolean narrow = false;
-        if (landscape) {
-            int capH = Math.min(Ui.dp(this, 240), Math.round(screenH * 0.6f));
-            if (boxH > capH) {
-                boxH = capH;
-                boxW = Math.round(boxH * PREVIEW_ASPECT);
-                narrow = true;
-            }
+        if (boxH > boxCapH) {
+            boxH = boxCapH;
+            boxW = Math.round(boxH * PREVIEW_ASPECT);
+            narrow = true;
         }
         if (boxW == lastPreviewW && boxH == lastPreviewH && stacked == lastPreviewStacked
                 && narrow == lastPreviewNarrow && landscape == lastPreviewLandscape) {
@@ -998,7 +1085,11 @@ public class MainActivity extends Activity {
     private void applyBoxLp(LinearLayout.LayoutParams lp, boolean stacked, boolean narrow,
                              int boxW, int boxH, boolean left) {
         if (stacked) {
-            lp.width = LinearLayout.LayoutParams.MATCH_PARENT;
+            // Height-capped (narrow) stacked boxes keep 16:9: a full-width
+            // box at the capped height would be wider than 16:9 and the
+            // transform would crop the picture again. The row gravity
+            // (CENTER_HORIZONTAL, set with narrow) centres them.
+            lp.width = narrow ? boxW : LinearLayout.LayoutParams.MATCH_PARENT;
             lp.weight = 0;
             lp.leftMargin = 0;
             lp.rightMargin = 0;
@@ -1058,6 +1149,10 @@ public class MainActivity extends Activity {
         // only the layout adapts. The transform needs the new sizes, so it
         // runs after this layout pass.
         layoutPreviewBoxes();
+        // The call above runs before the new layout pass, on the old
+        // measurements; re-run once laid out so the budget uses the real
+        // viewport for this orientation.
+        if (previewRow != null) previewRow.post(this::layoutPreviewBoxes);
         if (previewRow != null) previewRow.post(this::applyPreviewTransforms);
     }
 

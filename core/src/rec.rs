@@ -15,7 +15,9 @@ use ndk_sys::*;
 
 use crate::cams;
 use crate::log;
-use crate::util::{free_bytes, lock, now_secs, stamp, sweep, stash_parts_except};
+use crate::util::{
+    RotationKind, free_bytes, lock, now_secs, rotation_kind, stamp, sweep, stash_parts_except,
+};
 
 const COLOR_FORMAT_SURFACE: i32 = 0x7F00_0789; // AMEDIACODEC__COLOR_FormatSurface
 const AAC_PROFILE_LC: i32 = 2;
@@ -722,6 +724,24 @@ impl Seg {
                 .to_string();
         }
     }
+
+    /// Throw a young stub away without finalising it: stop/delete the muxer,
+    /// delete the `.part` and its `.idx`, unregister from live parts. No file
+    /// is left behind, no segment is counted, nothing is locked, nothing is
+    /// logged as closed. Used when a clock-base change across the compositor
+    /// switch rotates a segment that only just opened (see `rotation_kind` in
+    /// util.rs): finalising it would leave a 2-frame stub as the run's first
+    /// file, and the frames in it are black warm-up frames, not real video.
+    unsafe fn discard(self) {
+        AMediaMuxer_stop(self.muxer);
+        AMediaMuxer_delete(self.muxer);
+        if let Some(mut idx) = self.idx {
+            let _ = idx.flush();
+        }
+        let _ = fs::remove_file(self.path.with_extension("idx"));
+        let _ = fs::remove_file(&self.path);
+        unlive(&self.path);
+    }
 }
 
 /// The single microphone: one AAudio input stream, PCM out, no encoder.
@@ -1354,30 +1374,63 @@ unsafe fn pump_video(
                     let mut out_size: usize = 0;
                     let p = AMediaCodec_getOutputBuffer(codec, idx, &mut out_size);
                     if !p.is_null() {
-                        s.write(s.vtrack, p, &info);
-                        stats.bytes.fetch_add(info.size as u64, Ordering::Relaxed);
-                        if s.start_us >= 0 && info.presentationTimeUs - s.start_us >= seg_us {
-                            // The PTS span is what decides a rotation, so log
-                            // it with the segment's age: a jump of far more
-                            // than a segment length minutes into a run is a
-                            // clock-base change, and a segment that rotates
-                            // after a fraction of a second with one frame is
-                            // the 0 kB stub of 2026-12-02, not 60 s of video.
+                        // A rotation-sized span in a segment that only just
+                        // opened is a clock-base change across the compositor
+                        // switch, not a rotation (see rotation_kind in
+                        // util.rs): the segment opened on a warm-up frame the
+                        // encoder stamped with its own arrival-time clock,
+                        // and this frame is the first camera-timestamped
+                        // composited one. Discard the stub BEFORE writing
+                        // this frame into it, so the frame lands in the
+                        // fresh segment instead of being thrown away with
+                        // the stub.
+                        if s.start_us >= 0
+                            && rotation_kind(
+                                s.frames,
+                                s.opened_at.elapsed(),
+                                info.presentationTimeUs - s.start_us,
+                                seg_us,
+                            ) == RotationKind::DiscardYoung
+                        {
                             log::info(&format!(
-                                "segment rotation: pts span {}us over {} frames in {:.1}s wall (segment is {}s)",
+                                "segment clock-base change: pts span {}us over {} frames in {:.1}s wall — discarding young stub, reopening on composited timestamps",
                                 info.presentationTimeUs - s.start_us,
                                 s.frames,
-                                s.opened_at.elapsed().as_secs_f64(),
-                                cfg.segment_seconds
+                                s.opened_at.elapsed().as_secs_f64()
                             ));
-                            if let Some(done) = seg.take() {
-                                done.close(stats);
+                            if let Some(stub) = seg.take() {
+                                stub.discard();
                             }
                             *seg = Seg::open(*vfmt, afmt, dir, tag, stats.protect_gen.load(Ordering::Acquire));
-                            sweep(dir, cfg.keep_segments(), tag, cfg.max_age_days);
-                            if !ensure_space(dir, cfg.keep_segments(), tag, cfg.max_age_days, stats) {
-                                AMediaCodec_releaseOutputBuffer(codec, idx, false);
-                                return false;
+                        }
+                        // The segment may just have been reopened above; the
+                        // frame below goes to whichever segment is current.
+                        if let Some(s) = seg.as_mut() {
+                            s.write(s.vtrack, p, &info);
+                            stats.bytes.fetch_add(info.size as u64, Ordering::Relaxed);
+                            if s.start_us >= 0 && info.presentationTimeUs - s.start_us >= seg_us {
+                                // The PTS span is what decides a rotation, so log
+                                // it with the segment's age: a jump of far more
+                                // than a segment length minutes into a run is a
+                                // clock-base change, and a segment that rotates
+                                // after a fraction of a second with one frame is
+                                // the 0 kB stub of 2026-12-02, not 60 s of video.
+                                log::info(&format!(
+                                    "segment rotation: pts span {}us over {} frames in {:.1}s wall (segment is {}s)",
+                                    info.presentationTimeUs - s.start_us,
+                                    s.frames,
+                                    s.opened_at.elapsed().as_secs_f64(),
+                                    cfg.segment_seconds
+                                ));
+                                if let Some(done) = seg.take() {
+                                    done.close(stats);
+                                }
+                                *seg = Seg::open(*vfmt, afmt, dir, tag, stats.protect_gen.load(Ordering::Acquire));
+                                sweep(dir, cfg.keep_segments(), tag, cfg.max_age_days);
+                                if !ensure_space(dir, cfg.keep_segments(), tag, cfg.max_age_days, stats) {
+                                    AMediaCodec_releaseOutputBuffer(codec, idx, false);
+                                    return false;
+                                }
                             }
                         }
                     }

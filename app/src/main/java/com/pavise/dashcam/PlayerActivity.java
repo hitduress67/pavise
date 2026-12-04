@@ -274,6 +274,15 @@ public class PlayerActivity extends Activity {
         }
         loadClip(index, pendingAutoplay);
         if (fullscreen) setFullscreen(true);
+        // Opened while the phone is already landscape and the clip will play:
+        // use the screen instead of the 361x203 strip (see
+        // onConfigurationChanged). A paused open keeps the chrome, so Share /
+        // Keep / Delete stay one tap away.
+        else if (pendingAutoplay
+                && getResources().getConfiguration().orientation
+                        == Configuration.ORIENTATION_LANDSCAPE) {
+            setFullscreen(true);
+        }
     }
 
     @Override
@@ -620,8 +629,26 @@ public class PlayerActivity extends Activity {
         super.onConfigurationChanged(newConfig);
         // The activity is not destroyed on rotation (configChanges in the
         // manifest): the video keeps playing at the same position, and only
-        // the layout re-measures. A fullscreen rotation must not bring the
-        // system bars back.
+        // the layout re-measures.
+        //
+        // Rotating the phone while playing should use the screen: a 16:9 clip
+        // held landscape is a 361x203 strip with the chrome showing (S23 FE,
+        // 2026-12-04) unless the user finds "Full screen". Enter fullscreen
+        // on the rotation to landscape and leave it on the rotation back to
+        // portrait. This only runs on the configuration change itself, so a
+        // user who taps "Exit full screen" while holding the phone landscape
+        // stays out — no config change fires, nothing re-enters. And only
+        // while playing (or about to autoplay): a paused rotation is the
+        // user reaching for Share / Keep / Delete, not asking for a bigger
+        // picture.
+        boolean landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        boolean playing = (video != null && video.isPlaying()) || pendingAutoplay;
+        if (landscape && !fullscreen && playing) {
+            setFullscreen(true);
+        } else if (!landscape && fullscreen) {
+            setFullscreen(false);
+        }
+        // A fullscreen rotation must not bring the system bars back.
         if (fullscreen) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 WindowInsetsController ic = getWindow().getInsetsController();
