@@ -3,6 +3,36 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.15.3 — the timestamp stops jumping, the preview stops freezing, Start stays on screen
+
+Three fixes for things John reported against 0.15.2 on the Galaxy S23 FE, all from
+his log, not from the emulator.
+
+**Fixed**
+
+- **Turning the timestamp on made the preview change and freeze.** Two causes, both
+  proven from the log. First, the presentation timestamps jumped about 107,339 s
+  across the compositor switch: a black warm-up frame with no presentation time
+  took the encoder's arrival-time clock (~109,598 s monotonic), while the composited
+  frames carry the sensor timestamp (~216,938 s boottime) — the gap is the phone's
+  suspend time. The first segment rotated after 2 frames and closed as a 53 kB
+  stub. The segment now throws the young stub away and reopens on the jumping
+  frame. Second, the preview's flat-sample check flipped to the on-screen path in
+  the middle of the recording-start handover; it now waits the handover out
+  instead of switching mid-start.
+- **The previews still did not fit the screen.** In landscape the Start button was
+  141–143dp below the fold. The preview height is now budgeted from the measured
+  viewport with the insets included, so Start stays visible.
+- **Playback ignored the phone's orientation.** Rotating while a clip is playing
+  now enters fullscreen automatically; rotating back exits it.
+
+**Testing**
+
+- CI is green on main (build both flavours, emulator Record on Android 30/36 and
+  Install Play on Android 30/36). What CI cannot prove, and this release does not
+  claim: how the previews fit or how playback feels in the hand. Those fixes are
+  layout math — they still need eyes on the S23 FE.
+
 ## 0.15.2 — the preview and the player show the whole picture
 
 One fix for how the app looks, after John tested 0.15.1 on the Galaxy S23 FE and
