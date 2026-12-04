@@ -168,17 +168,16 @@ public class MainActivity extends Activity {
         View frontBox = makePreview(1);
 
         LinearLayout.LayoutParams left =
-                new LinearLayout.LayoutParams(0, previewBoxHeightPx(), 1f);
-        left.rightMargin = Ui.dp(this, 4);
+                new LinearLayout.LayoutParams(0, 0, 1f);
         previewRow.addView(backBox, left);
         previewLeftLp = left;
         LinearLayout.LayoutParams right =
-                new LinearLayout.LayoutParams(0, previewBoxHeightPx(), 1f);
-        right.leftMargin = Ui.dp(this, 4);
+                new LinearLayout.LayoutParams(0, 0, 1f);
         previewRow.addView(frontBox, right);
         previewRightLp = right;
         root.addView(previewRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        layoutPreviewBoxes();
 
         // ---- state line: dot, word, timer
         LinearLayout status = new LinearLayout(this);
@@ -915,37 +914,120 @@ public class MainActivity extends Activity {
         }
         if (!back) attachPreview(0, null);
         if (!front) attachPreview(1, null);
+        // The box sizes follow the mode (see layoutPreviewBoxes): a mode
+        // change that leaves the heights stale would crop or stretch the
+        // picture again.
+        layoutPreviewBoxes();
         // A box that just became visible needs its aspect transform; a hidden
         // one has no size to transform against.
         applyPreviewTransforms();
     }
 
-    /**
-     * The preview boxes are fixed-height in portrait. In landscape the screen is
-     * short and wide, so the boxes grow to 60% of the screen height (capped at
-     * 240dp) — at that size the two side-by-side boxes stay close to the 16:9
-     * camera image instead of a letterbox strip.
-     */
-    private int previewBoxHeightPx() {
-        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        int screenHdp = Math.round(dm.heightPixels / dm.density);
-        boolean landscape = getResources().getConfiguration().orientation
+    /** The camera image is 16:9 (1280x720 buffer); the boxes must be too. */
+    private static final float PREVIEW_ASPECT = 16f / 9f;
+
+    private boolean bothPreviewsVisible() {
+        return "both".equals(prefs.getString("mode", "back"));
+    }
+
+    private boolean isLandscape() {
+        return getResources().getConfiguration().orientation
                 == Configuration.ORIENTATION_LANDSCAPE;
-        return Ui.dp(this, landscape ? Math.min(240, Math.round(screenHdp * 0.6f)) : 172);
     }
 
+    // Last geometry layoutPreviewBoxes applied. The 1 s render tick calls it
+    // through applyPreviewVisibility, so it must be a no-op unless the
+    // orientation, the mode or the box size actually changed.
+    private int lastPreviewW = -1, lastPreviewH = -1;
+    private boolean lastPreviewStacked, lastPreviewNarrow, lastPreviewLandscape;
+
+    /**
+     * Size the preview boxes to the camera image instead of fixing their
+     * height. A fixed height with a centre-crop transform threw the picture
+     * away: 40% of the width in portrait both-mode, 19% of the height in
+     * portrait single-mode, 50% of the height in landscape single-mode
+     * (numbers in hidden_files/visual-fix-diagnosis-2026-12-04.md).
+     *
+     * <ul>
+     * <li>Portrait, both cameras: stack the boxes full-width. Two 16:9 boxes
+     * side by side would be 103dp strips — correct but unreadable as a live
+     * view. The page scrolls and the Start button stays above the fold.</li>
+     * <li>Portrait, one camera: one full-width 16:9 box.</li>
+     * <li>Landscape, both cameras: side by side, height from the width.</li>
+     * <li>Landscape, one camera: a full-width 16:9 box would be taller than
+     * the screen, so the height is capped at 240dp and the box is narrowed
+     * to 16:9 and centred in the row.</li>
+     * </ul>
+     */
     private void layoutPreviewBoxes() {
-        int h = previewBoxHeightPx();
-        if (previewLeftLp != null) previewLeftLp.height = h;
-        if (previewRightLp != null) previewRightLp.height = h;
-        if (previewRow != null) previewRow.requestLayout();
+        if (previewRow == null || previewLeftLp == null || previewRightLp == null) return;
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        int screenW = dm.widthPixels, screenH = dm.heightPixels;
+        int rowW = screenW - 2 * Ui.dp(this, Ui.MARGIN);
+        int gapPx = Ui.dp(this, 8);
+        boolean landscape = isLandscape();
+        boolean both = bothPreviewsVisible();
+        boolean stacked = !landscape && both;
+        int boxW = (both && !stacked) ? (rowW - gapPx) / 2 : rowW;
+        int boxH = Math.round(boxW / PREVIEW_ASPECT);
+        boolean narrow = false;
+        if (landscape) {
+            int capH = Math.min(Ui.dp(this, 240), Math.round(screenH * 0.6f));
+            if (boxH > capH) {
+                boxH = capH;
+                boxW = Math.round(boxH * PREVIEW_ASPECT);
+                narrow = true;
+            }
+        }
+        if (boxW == lastPreviewW && boxH == lastPreviewH && stacked == lastPreviewStacked
+                && narrow == lastPreviewNarrow && landscape == lastPreviewLandscape) {
+            return;
+        }
+        lastPreviewW = boxW;
+        lastPreviewH = boxH;
+        lastPreviewStacked = stacked;
+        lastPreviewNarrow = narrow;
+        lastPreviewLandscape = landscape;
+        previewRow.setOrientation(stacked ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        previewRow.setGravity(narrow ? Gravity.CENTER_HORIZONTAL : Gravity.NO_GRAVITY);
+        applyBoxLp(previewLeftLp, stacked, narrow, boxW, boxH, true);
+        applyBoxLp(previewRightLp, stacked, narrow, boxW, boxH, false);
+        previewRow.requestLayout();
+    }
+
+    private void applyBoxLp(LinearLayout.LayoutParams lp, boolean stacked, boolean narrow,
+                             int boxW, int boxH, boolean left) {
+        if (stacked) {
+            lp.width = LinearLayout.LayoutParams.MATCH_PARENT;
+            lp.weight = 0;
+            lp.leftMargin = 0;
+            lp.rightMargin = 0;
+            lp.topMargin = left ? 0 : Ui.dp(this, 4);
+            lp.bottomMargin = left ? Ui.dp(this, 4) : 0;
+        } else if (narrow) {
+            lp.width = boxW;
+            lp.weight = 0;
+            lp.leftMargin = 0;
+            lp.rightMargin = 0;
+            lp.topMargin = 0;
+            lp.bottomMargin = 0;
+        } else {
+            lp.width = 0;
+            lp.weight = 1f;
+            lp.leftMargin = left ? 0 : Ui.dp(this, 4);
+            lp.rightMargin = left ? Ui.dp(this, 4) : 0;
+            lp.topMargin = 0;
+            lp.bottomMargin = 0;
+        }
+        lp.height = boxH;
     }
 
     /**
-     * A TextureView stretches its buffer to fill the view by default, so the
-     * 1280x720 camera image was squeezed into the near-square preview boxes.
-     * Centre-crop instead: scale to cover the view, centred, so the picture
-     * keeps its shape in portrait and in landscape.
+     * A TextureView stretches its buffer to fill the view by default. The boxes
+     * are sized 16:9 by layoutPreviewBoxes, so this is the identity up to a
+     * pixel of rounding — it stays as a guard, so a box that is not exactly
+     * 16:9 still shows the picture undistorted (centre-crop) instead of
+     * squeezed.
      */
     private void applyPreviewTransform(TextureView v) {
         if (v == null || v.getVisibility() != View.VISIBLE) return;
