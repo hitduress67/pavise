@@ -159,7 +159,7 @@ MediaCodec, MediaMuxer). A small Java shell owns the activity, the
 foreground service and the permission flow. There is no Gradle, no CameraX
 and no Kotlin. Package `com.pavise.dashcam` (GitHub),
 `com.pavise.dashcam.play` (Google Play), minSdk 26, targetSdk 36,
-arm64-v8a. Current release: 0.15.2.
+arm64-v8a. Current release: 0.15.3.
 
 Build from source (needs Rust with the `aarch64-linux-android` target,
 Android SDK build-tools 35+, platform 36 and NDK r28+
@@ -167,7 +167,7 @@ Android SDK build-tools 35+, platform 36 and NDK r28+
 
 ```bash
 rustup target add aarch64-linux-android
-./build.sh                    # -> dist/Pavise-0.15.2-github-arm64-v8a.apk
+./build.sh                    # -> dist/Pavise-0.15.3-github-arm64-v8a.apk
 ABI=x86_64 SIGN=0 ./build.sh  # emulator/CI ABI, unsigned
 FLAVOUR=play SIGN=0 ./build.sh  # Play flavour (package com.pavise.dashcam.play), unsigned
 ```
