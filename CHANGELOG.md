@@ -3,6 +3,31 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.15.2 — the preview and the player show the whole picture
+
+One fix for how the app looks, after John tested 0.15.1 on the Galaxy S23 FE and
+said the preview and the video player both look bad.
+
+**Fixed**
+
+- **The preview was cropping away about 40% of the picture's width.** The preview
+  boxes were near-square and the image was centre-cropped into them, so in both mode
+  each camera lost a big slice of its sides. The boxes are now sized to the 16:9
+  picture from the display metrics: in portrait, both-mode stacks the two previews
+  full-width; in landscape, the single preview is narrowed and centred. Nothing about
+  the recording or the timestamp changes — only what the preview boxes measure.
+- **The video player showed the clip small.** The video box now sizes itself to the
+  clip, and fullscreen asks for sensor-landscape so the video actually gets big
+  instead of staying a small box. Long clip titles stay on one line with an
+  ellipsis instead of wrapping.
+
+**Testing**
+
+- CI is green on main (build both flavours, emulator Record on Android 30/36 and
+  Install Play on Android 30/36). What CI cannot prove, and this release does not
+  claim: how the preview and the player actually look. That fix is layout math —
+  no screenshots of the phone arrived — so it still needs eyes on the S23 FE.
+
 ## 0.15.1 — the preview stops freezing, the phone rotates, the seconds keep up
 
 Three fixes for things John reported against 0.15.0 on the Galaxy S23 FE.
