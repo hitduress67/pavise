@@ -3,6 +3,7 @@ package com.pavise.dashcam;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.net.Uri;
@@ -14,6 +15,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -47,11 +49,15 @@ public class PlayerActivity extends Activity {
     public static final String EXTRA_INDEX = "index";
 
     private VideoView video;
+    private FrameLayout videoBox;
+    private LinearLayout root;
     private SeekBar seek;
     private TextView timeCur, timeTotal, playBtn, titleView, keepBtn;
     private TextView prevBtn, nextBtn, fsBtn;
     private LinearLayout header, controlsRow, navRow;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    /** Width / height of the clip being played; 16:9 until onPrepared says otherwise. */
+    private float videoAspect = 16f / 9f;
 
     /** Clips to step through; a single entry when opened from outside the list. */
     private final List<File> clipFiles = new ArrayList<>();
@@ -94,7 +100,7 @@ public class PlayerActivity extends Activity {
             singleUri = getIntent().getData();
         }
 
-        LinearLayout root = new LinearLayout(this);
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(0xFF000000);
         int m = Ui.dp(this, Ui.MARGIN);
@@ -111,6 +117,10 @@ public class PlayerActivity extends Activity {
 
         titleView = Ui.text(this, currentTitle(), 15f, Ui.TEXT);
         titleView.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        // A filename is long; without this it wraps to two lines, the header
+        // grows, and the video is pushed down.
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         header.addView(titleView, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -128,15 +138,31 @@ public class PlayerActivity extends Activity {
         header.addView(del);
         root.addView(header);
 
+        // The video lives in a box sized to the clip (see sizeVideoBox).
+        // Before the fix the VideoView itself took the whole space between
+        // the header and the controls with a weight, measured itself to the
+        // 16:9 video, and left ~490dp of black void below a 211dp strip —
+        // and "Full screen" only hid the buttons without enlarging the
+        // picture at all.
+        videoBox = new FrameLayout(this);
+        LinearLayout.LayoutParams vblp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        vblp.topMargin = Ui.dp(this, 12);
+        videoBox.setLayoutParams(vblp);
+        root.addView(videoBox);
+
         video = new VideoView(this);
-        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        vlp.topMargin = Ui.dp(this, 12);
-        video.setLayoutParams(vlp);
+        // The VideoView measures itself to the video aspect inside the box,
+        // so in fullscreen — where the box fills the screen — the picture
+        // stays centred at the largest size that fits.
         // A clip must not let the screen sleep halfway through it.
         video.setKeepScreenOn(true);
         video.setOnClickListener(v -> onVideoTap());
-        root.addView(video);
+        FrameLayout.LayoutParams fvlp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        fvlp.gravity = Gravity.CENTER;
+        video.setLayoutParams(fvlp);
+        videoBox.addView(video);
 
         controlsRow = new LinearLayout(this);
         controlsRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -205,8 +231,16 @@ public class PlayerActivity extends Activity {
         setContentView(root);
         // API 35+ enforces edge-to-edge: draw behind the bars, pad by the insets.
         Ui.edgeToEdge(this, root);
+        // The box is sized from the measured chrome (see sizeVideoBox), so it
+        // is re-fit after every layout — first open, rotation, and entering
+        // or leaving fullscreen.
+        root.addOnLayoutChangeListener((v, left, top, right, bottom, ol, ot, orr, ob) -> sizeVideoBox());
+        videoBox.post(this::sizeVideoBox);
 
         video.setOnPreparedListener(mp -> {
+            if (mp.getVideoWidth() > 0 && mp.getVideoHeight() > 0) {
+                videoAspect = (float) mp.getVideoWidth() / mp.getVideoHeight();
+            }
             seek.setMax(mp.getDuration());
             timeTotal.setText(fmt(mp.getDuration()));
             if (pendingSeek > 0 && pendingSeek < mp.getDuration()) {
@@ -219,6 +253,7 @@ public class PlayerActivity extends Activity {
             pendingAutoplay = false;
             syncPlayButton();
             ui.post(progressTick);
+            sizeVideoBox();
         });
         video.setOnCompletionListener(mp -> {
             // A dashcam is reviewed clip by clip: step on when there is a
@@ -384,10 +419,73 @@ public class PlayerActivity extends Activity {
         }
     }
 
+    // Last box size sizeVideoBox applied; the layout-change listener calls
+    // it after every layout, so it must be a no-op unless the size or the
+    // mode actually changed, or the layout would loop.
+    private int lastVideoBoxW = -1, lastVideoBoxH = -1;
+    private boolean lastVideoBoxFs;
+
+    /**
+     * Size the video box to the clip, centred, in both modes.
+     *
+     * <p>Normal mode: the box is exactly the video size for the space the
+     * chrome leaves, so the controls sit directly under the picture instead
+     * of half a screen of black below a small strip. Fullscreen: the box
+     * takes the whole remaining space and the VideoView centres itself
+     * inside it at the largest size that fits.
+     */
+    private void sizeVideoBox() {
+        if (videoBox == null || root == null) return;
+        int availW = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
+        int availH = root.getHeight() - root.getPaddingTop() - root.getPaddingBottom();
+        if (availW <= 0 || availH <= 0) return;
+        if (!fullscreen) {
+            availH -= header.getHeight() + controlsRow.getHeight() + navRow.getHeight()
+                    + Ui.dp(this, 12) + Ui.dp(this, 10) + Ui.dp(this, 6);
+        }
+        if (availH <= 0) return;
+        float a = videoAspect > 0 ? videoAspect : 16f / 9f;
+        int vw, vh;
+        if (fullscreen) {
+            vw = availW;
+            vh = availH;
+        } else {
+            vw = Math.min(availW, Math.round(availH * a));
+            vh = Math.round(vw / a);
+        }
+        if (vw == lastVideoBoxW && vh == lastVideoBoxH && fullscreen == lastVideoBoxFs) return;
+        lastVideoBoxW = vw;
+        lastVideoBoxH = vh;
+        lastVideoBoxFs = fullscreen;
+        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) videoBox.getLayoutParams();
+        lp.topMargin = fullscreen ? 0 : Ui.dp(this, 12);
+        if (fullscreen) {
+            lp.width = LinearLayout.LayoutParams.MATCH_PARENT;
+            lp.height = 0;
+            lp.weight = 1f;
+            lp.gravity = Gravity.NO_GRAVITY;
+        } else {
+            lp.width = vw;
+            lp.height = vh;
+            lp.weight = 0;
+            lp.gravity = Gravity.CENTER_HORIZONTAL;
+        }
+        videoBox.setLayoutParams(lp);
+    }
+
     private void setFullscreen(boolean on) {
         fullscreen = on;
         showChrome(!on);
         if (fsBtn != null) fsBtn.setText(on ? "Exit full screen" : "Full screen");
+        // A 16:9 clip on a portrait phone is a strip whatever the chrome
+        // does; fullscreen has to mean turning the phone. Requesting
+        // sensor-landscape rotates the activity (configChanges: no
+        // recreation, playback continues at the same position) and the video
+        // then fills the wide screen. Leaving fullscreen hands orientation
+        // back to the sensor.
+        setRequestedOrientation(on
+                ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             WindowInsetsController ic = getWindow().getInsetsController();
             if (ic != null) {
@@ -400,6 +498,7 @@ public class PlayerActivity extends Activity {
                 }
             }
         }
+        sizeVideoBox();
     }
 
     private final Runnable progressTick = new Runnable() {
@@ -532,6 +631,7 @@ public class PlayerActivity extends Activity {
                 }
             }
         }
+        sizeVideoBox();
     }
 
     @Override
