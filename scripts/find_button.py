@@ -7,6 +7,9 @@ its button. Dialog buttons are android.widget.Button; the list rows and
 titles are TextViews, so filtering on the class and matching the text exactly
 picks the button and nothing else.
 
+The match is case-insensitive: the Material alert theme uppercases button
+text, so a "Rename clip" button appears in the tree as "RENAME CLIP".
+
     python3 scripts/find_button.py window_dump.xml "Move to Trash"
 """
 import re
@@ -26,7 +29,9 @@ for node in re.findall(r"<node\b[^>]*>", xml):
 
     if attr("class") != "android.widget.Button":
         continue
-    if attr("text") != needle:
+    # The Material alert theme uppercases button text ("RENAME CLIP" for a
+    # "Rename clip" button), so compare case-insensitively.
+    if attr("text").lower() != needle.lower():
         continue
     bounds = re.search(r"bounds=\"\[(\d+),(\d+)\]\[(\d+),(\d+)\]\"", node)
     if not bounds:

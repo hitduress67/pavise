@@ -271,10 +271,10 @@ dump_tree() {
     if [ "${nodes:-0}" -ge 10 ] && grep -q "com.pavise.dashcam" ui.xml 2>/dev/null; then
       return 0
     fi
-    echo "  tree attempt $attempt gave only ${nodes:-0} nodes; retrying"
+    echo "  tree attempt $attempt gave only ${nodes:-0} nodes; retrying" >&2
     sleep 2
   done
-  echo "  WARN: the accessibility tree could not be read (uiautomator dump failed 3x)"
+  echo "  WARN: the accessibility tree could not be read (uiautomator dump failed 3x)" >&2
   return 1
 }
 
