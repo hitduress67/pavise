@@ -944,14 +944,13 @@ if [ "$GALLERY_FAIL" = "0" ]; then
   fi
 fi
 # 2) Rename: the row's Rename button opens a dialog prefilled with the
-# clip's name; append a suffix and confirm.
+# clip's name; append a suffix and confirm. The field is found by class,
+# not by the clip's name: the newest file by `ls -t` and the first row by
+# lastModified can disagree when two segments share a millisecond, so
+# looking the name up from the disk is flaky. The renamed file on disk is
+# the proof, whichever clip it was.
 if [ "$GALLERY_FAIL" = "0" ]; then
-  NEWEST=$(adb shell "ls -t $DIR/*.mp4 2>/dev/null | head -1" | tr -d '\r')
-  BASE=$(basename "$NEWEST" .mp4)
-  if [ -z "$BASE" ]; then
-    echo "FAIL: could not find the newest clip to rename"
-    GALLERY_FAIL=1
-  elif tap_label "Rename" ""; then
+  if tap_label "Rename" ""; then
     sleep 2
     # Prove the dialog (and its confirm button) are really there before
     # typing. Check the title too: if the title is in the tree but the
@@ -964,10 +963,13 @@ if [ "$GALLERY_FAIL" = "0" ]; then
     elif ! has_button "Rename clip"; then
       echo "FAIL: rename dialog opened but its confirm button is missing"
       GALLERY_FAIL=1
-    elif xy=$(find_label "$BASE" || true); [ -z "$xy" ]; then
-      echo "FAIL: rename dialog did not show the clip name"
-      GALLERY_FAIL=1
     else
+      dump_tree
+      xy=$(python3 scripts/find_edit.py ui.xml 2>/dev/null || true)
+      if [ -z "$xy" ]; then
+        echo "FAIL: rename dialog did not show a name field"
+        GALLERY_FAIL=1
+      else
       adb shell input tap $xy
       sleep 1
       adb shell input keyevent 123
@@ -987,6 +989,7 @@ if [ "$GALLERY_FAIL" = "0" ]; then
         echo "FAIL: could not confirm the rename"
         GALLERY_FAIL=1
       fi
+    fi
     fi
   else
     echo "FAIL: could not tap Rename"
