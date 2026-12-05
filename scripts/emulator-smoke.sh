@@ -850,6 +850,15 @@ say "gallery export, trash, rename"
 # nothing if the file never moved.
 tap_button() {   # $1 = exact dialog-button text, $2 = logcat pattern that proves it worked
   for attempt in 1 2 3; do
+    # A dialog with a text field leaves the soft keyboard up, and on the
+    # emulator's small screen the keyboard can push the confirm button
+    # below the fold, where uiautomator does not report it. Hide the
+    # keyboard before re-reading the tree (Escape, never Back — Back
+    # would dismiss the dialog).
+    if [ "$attempt" -gt 1 ]; then
+      adb shell input keyevent 111 >/dev/null 2>&1 || true
+      sleep 1
+    fi
     dump_tree
     xy=$(python3 scripts/find_button.py ui.xml "$1" 2>/dev/null || true)
     if [ -n "$xy" ]; then
@@ -865,7 +874,18 @@ tap_button() {   # $1 = exact dialog-button text, $2 = logcat pattern that prove
     fi
     sleep 2
   done
+  # Keep the tree that failed, so a later failure can be diagnosed from
+  # the artifact instead of guessed at from the log.
+  safe=$(echo "$1" | tr ' ' '_' | tr -cd 'A-Za-z0-9_')
+  cp ui.xml "ui-failed-${safe}.xml" 2>/dev/null || true
   return 1
+}
+# has_button: like tap_button, but only checks the button is in the tree —
+# used to prove a dialog really opened before the test starts typing in it.
+has_button() {   # $1 = exact dialog-button text
+  dump_tree
+  xy=$(python3 scripts/find_button.py ui.xml "$1" 2>/dev/null || true)
+  [ -n "$xy" ]
 }
 adb shell am force-stop "$PKG" >/dev/null 2>&1
 adb shell am start -W -n "$PKG/.RecordingsActivity" >/dev/null 2>&1
@@ -911,8 +931,13 @@ if [ "$GALLERY_FAIL" = "0" ]; then
     GALLERY_FAIL=1
   elif tap_label "Rename" ""; then
     sleep 2
-    xy=$(find_label "$BASE" || true)
-    if [ -z "$xy" ]; then
+    # Prove the dialog (and its confirm button) are really there before
+    # typing: if the button is missing with the keyboard still down, the
+    # dialog itself is broken, not the typing.
+    if ! has_button "Rename clip"; then
+      echo "FAIL: rename dialog opened but its confirm button is missing"
+      GALLERY_FAIL=1
+    elif xy=$(find_label "$BASE" || true); [ -z "$xy" ]; then
       echo "FAIL: rename dialog did not show the clip name"
       GALLERY_FAIL=1
     else
@@ -920,6 +945,10 @@ if [ "$GALLERY_FAIL" = "0" ]; then
       sleep 1
       adb shell input keyevent 123
       adb shell input text "_renamed"
+      # Hide the keyboard again: on the emulator's small screen it can
+      # push the confirm button below the fold.
+      adb shell input keyevent 111 >/dev/null 2>&1 || true
+      sleep 1
       if tap_button "Rename clip" "renamed .*_renamed.mp4"; then
         sleep 2
         RENAMED=$(adb shell "ls $DIR/*_renamed.mp4 2>/dev/null | wc -l" | tr -d ' \r')

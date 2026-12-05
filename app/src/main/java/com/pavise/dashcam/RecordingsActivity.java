@@ -361,6 +361,10 @@ public class RecordingsActivity extends Activity {
         }
         final EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_TEXT);
+        // One line: a wrapping field grows the dialog, and on a small
+        // screen with the keyboard up the confirm button can end up
+        // below the fold. A file name has no business wrapping.
+        input.setSingleLine(true);
         input.setText(base);
         input.setSelection(base.length());
         input.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
