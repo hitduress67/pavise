@@ -14,7 +14,7 @@ import android.hardware.SensorManager;
  * the engine to protect the segment being written.
  *
  * Thresholds are linear acceleration in m/s² after gravity is removed — around
- * 0.3 g for the highest sensitivity, rising to ~2.5 g which only a real collision
+ * 0.8 g for the highest sensitivity, rising to ~2.5 g which only a real collision
  * reaches. Optional: level 0 disables it entirely.
  */
 final class ImpactMonitor implements SensorEventListener {

@@ -363,7 +363,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Newest three clips, as frames, so the app opens on something recognisable. */
+    /** Newest four clips, as frames, so the app opens on something recognisable. */
     private boolean recentRefreshRunning;
     private void refreshRecent() {
         if (recentStrip == null || recentRefreshRunning) {
@@ -649,6 +649,7 @@ public class MainActivity extends Activity {
     /** Mean and variance of what the preview view is actually showing, or null if unreadable. */
     private String previewPixelReport() {
         Bitmap b = null;
+        boolean fromTexture = false;
         if (useSoftPreview || softPreview != null) {
             b = lastSoftBitmap;
             if (b == null || b.isRecycled()) {
@@ -668,6 +669,7 @@ public class MainActivity extends Activity {
             if (b == null) {
                 return "unreadable (no bitmap)";
             }
+            fromTexture = true;
         }
         double sum = 0, sum2 = 0;
         int n = 0;
@@ -683,7 +685,12 @@ public class MainActivity extends Activity {
                 }
             }
         } finally {
-            b.recycle();
+            // Only the TextureView copy is ours to free: lastSoftBitmap is
+            // the exact object the soft-preview ImageView is displaying, and
+            // recycling it crashes the next draw ("trying to use a recycled
+            // bitmap"). Soft bitmaps are reclaimed by GC when onFrame
+            // replaces the reference.
+            if (fromTexture) b.recycle();
         }
         if (n == 0) {
             return "unreadable (empty bitmap)";
@@ -1409,10 +1416,12 @@ public class MainActivity extends Activity {
 
         String thermal = DashcamService.thermalNote;
         String audioNote = DashcamService.audioNote;
+        String recovered = DashcamService.recoveredNote;
         subText.setText("Keeping the last " + prefs.getInt("retention", 15) + " min"
                 + (prefs.getBoolean("audio", true) ? "  ·  sound on" : "")
                 + (audioNote.isEmpty() ? "" : "  ·  " + audioNote)
-                + (thermal.isEmpty() ? "" : "  ·  " + thermal));
+                + (thermal.isEmpty() ? "" : "  ·  " + thermal)
+                + (recovered.isEmpty() ? "" : "  ·  " + recovered));
     }
 
     private final Runnable tick = new Runnable() {
@@ -1462,9 +1471,11 @@ public class MainActivity extends Activity {
                 JSONObject st = new JSONObject(NativeBridge.nativeStatus());
                 long mb = st.optLong("bytes", 0) / (1024 * 1024);
                 long lockedClips = st.optLong("locked", 0);
+                String recovered = DashcamService.recoveredNote;
                 subText.setText("Keeping the last " + prefs.getInt("retention", 15) + " min  ·  "
                         + st.optLong("segments", 0) + " batches  ·  " + mb + " MB"
-                        + (lockedClips > 0 ? "  ·  " + lockedClips + " locked" : ""));
+                        + (lockedClips > 0 ? "  ·  " + lockedClips + " locked" : "")
+                        + (recovered.isEmpty() ? "" : "  ·  " + recovered));
                 if (clipsTile != null) {
                     clipsTile.setText(String.valueOf(st.optLong("segments", 0)));
                 }

@@ -4,6 +4,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.util.Log;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -59,7 +60,9 @@ public final class TimestampOverlay {
             while (running) {
                 try {
                     render(fmt.format(new Date()), bg, text, small);
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    // One bad render must not kill the stamp thread.
+                    Log.w("Pavise", "timestamp render failed", t);
                 }
                 try {
                     // Sleep until the next wall-clock second boundary, not
@@ -69,9 +72,20 @@ public final class TimestampOverlay {
                     // to the boundary the stamp ticks exactly once a
                     // second and shows the second that just started.
                     long now = System.currentTimeMillis();
-                    Thread.sleep(1000 - (now % 1000));
+                    long delay = 1000 - (now % 1000);
+                    // A render that runs past the boundary makes the delay
+                    // zero or negative, and sleep() throws
+                    // IllegalArgumentException — which the old
+                    // InterruptedException-only catch let kill the thread
+                    // (running stayed true, so start() would never restart
+                    // it and the stamp stopped for the rest of the
+                    // recording). Clamp and keep going.
+                    if (delay < 50) delay = 50;
+                    Thread.sleep(delay);
                 } catch (InterruptedException e) {
                     break;
+                } catch (Throwable t) {
+                    Log.w("Pavise", "timestamp sleep failed", t);
                 }
             }
         }, "pavise-timestamp");

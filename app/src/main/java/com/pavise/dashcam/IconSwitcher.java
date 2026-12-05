@@ -29,7 +29,7 @@ public final class IconSwitcher {
             "Shield is the solid rust shield on a tile. Outline is the simplified line art on "
                     + "black. OLED is the solid shield on pure black, for OLED screens and dark "
                     + "wallpapers. All three are the same shield, drawn by scripts/make_icons.py.";
-    public static final int DEFAULT = 2; // Line dark, matching dark-mode default icons
+    public static final int DEFAULT = 2; // OLED, matching dark-mode default icons
 
     private static final String[] ALIASES = {".IconClassic", ".IconArctic", ".IconArcticDark"};
 

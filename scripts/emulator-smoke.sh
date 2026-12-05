@@ -703,6 +703,25 @@ if [ "${CLOSED:-0}" -lt 1 ]; then
   NOFRAME_FAIL=1
   FAIL=1
 fi
+# A closed segment is genuinely empty only when it has no frames or
+# almost no bytes. The old 100 kB bar was a false positive: the
+# emulator's near-static virtual scene legitimately compresses a minute
+# of video to ~3 kB (3,232 bytes over 718 frames, 2026-12-05), so byte
+# size alone cannot tell "muxer wrote almost nothing" from "scene
+# compresses to almost nothing". Frame count is the real signal: the
+# skill requires rejecting a segment closed at zero kilobytes, which
+# the logged kB figure shows as 0.
+EMPTY_SEGS=$(cat pavise-recording.txt pavise-stopped.txt 2>/dev/null \
+  | grep -E -o "closed PAVISE_[^ ]* \([0-9]+ kB(, [0-9]+ bytes)?, [0-9]+ frames" \
+  | sed -E 's/.*\(([0-9]+) kB(, [0-9]+ bytes)?, ([0-9]+) frames/\1 \3/' \
+  | awk '$1 == 0 || $2 == 0' | wc -l | tr -d ' ')
+echo "closed segments that are empty (0 frames or under 1 KiB): ${EMPTY_SEGS:-0}"
+if [ "${EMPTY_SEGS:-0}" -gt 0 ]; then
+  echo "FAIL: a closed segment is empty — 0 frames or under 1 KiB"
+  grep -h "closed PAVISE_" pavise-recording.txt pavise-stopped.txt 2>/dev/null | tail -3
+  NOFRAME_FAIL=1
+  FAIL=1
+fi
 # Audio is on by default, so a segment without the AAC track is a regression, not a setting.
 # MediaMuxer fixes its track list at start(), which makes this easy to lose silently.
 if ! echo "$TRACKS" | grep -q "video+audio"; then
