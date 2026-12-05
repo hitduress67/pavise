@@ -57,9 +57,12 @@ public class MainActivity extends Activity {
     private View previewBackBox, previewFrontBox;
     /** Bitmap-painted preview for devices where the camera's own surface shows nothing. */
     private ImageView softBack, softFront;
-    private SoftPreview softPreview;
-    private Bitmap lastSoftBitmap;
+    private SoftPreview softPreview, softPreviewFront;
+    private Bitmap lastSoftBitmap, lastSoftBitmapFront;
     private boolean useSoftPreview;
+    /** Disk counts from refreshRecent's own file list — what the tiles show
+     *  when idle, so they agree with RECENT. -1 until the first refresh. */
+    private long diskClips = -1, diskBytes = -1;
     /** Kept so the NativeBridge reference can be handed back when the view goes away. */
     private Surface backSurface, frontSurface;
     private boolean lastRunning;
@@ -392,6 +395,15 @@ public class MainActivity extends Activity {
                 }
             }
             clips.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+            // The same file list the tiles must agree with: stash its count
+            // and size so the idle tiles show what is on disk, not the live
+            // engine counters (which reset when the engine stops).
+            long totalBytes = 0;
+            for (File f : clips) {
+                totalBytes += f.length();
+            }
+            final long diskCount = clips.size();
+            final long diskSize = totalBytes;
             final List<Bitmap> frames = new ArrayList<>();
             for (final File f : clips) {
                 if (frames.size() >= 4) {
@@ -410,6 +422,8 @@ public class MainActivity extends Activity {
             }
             ui.post(() -> {
                 recentRefreshRunning = false;
+                diskClips = diskCount;
+                diskBytes = diskSize;
                 if (recentStrip == null || isFinishing()) {
                     return;
                 }
@@ -456,6 +470,16 @@ public class MainActivity extends Activity {
         box.setClipToOutline(true);
         TextureView v = new TextureView(this);
         v.setOpaque(true);
+        // The transform is computed from the view's size: re-assert it on
+        // every size change, or a resize leaves a stale matrix behind and
+        // the picture no longer fills the box (S23 FE, 2026-12-05: a
+        // 347x195 picture in a 374x211 box, top-left aligned, showing the
+        // box rounding on the top-left corner only). setTransform does not
+        // change the view size, so this cannot loop (same pattern as
+        // PlayerActivity, which re-fits its video box on layout change).
+        v.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, orr, ob) -> {
+            if (r - l != orr - ol || b - t != ob - ot) applyPreviewTransform(v);
+        });
         v.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
             public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
@@ -646,31 +670,49 @@ public class MainActivity extends Activity {
         }
     };
 
-    /** Mean and variance of what the preview view is actually showing, or null if unreadable. */
+    /** Mean and variance of what the preview views are actually showing, or null if unreadable. */
     private String previewPixelReport() {
-        Bitmap b = null;
-        boolean fromTexture = false;
-        if (useSoftPreview || softPreview != null) {
-            b = lastSoftBitmap;
-            if (b == null || b.isRecycled()) {
-                return null;
+        String mode = prefs.getString("mode", "back");
+        boolean needBack = !"front".equals(mode);
+        boolean needFront = !"back".equals(mode);
+        boolean soft = useSoftPreview || softPreview != null || softPreviewFront != null;
+        // In both mode report the WORSE of the two views: a black front
+        // preview must count as flat even when the back is fine (S23 FE,
+        // 2026-12-05 — the front went black while the back kept working,
+        // and the old code only ever sampled the back).
+        double[] worst = null;
+        if (soft) {
+            if (needBack) {
+                double[] s = pixelStats(lastSoftBitmap, false);
+                if (s == null) return null;
+                if (worst == null || s[1] < worst[1]) worst = s;
+            }
+            if (needFront) {
+                double[] s = pixelStats(lastSoftBitmapFront, false);
+                if (s == null) return null;
+                if (worst == null || s[1] < worst[1]) worst = s;
             }
         } else {
-            TextureView v = surfaceReady(previewBack) ? previewBack
-                    : surfaceReady(previewFront) ? previewFront : null;
-            if (v == null) {
-                return null;
+            if (needBack) {
+                double[] s = textureStats(previewBack);
+                if (s == null) return null;
+                if (worst == null || s[1] < worst[1]) worst = s;
             }
-            try {
-                b = v.getBitmap(160, 90);
-            } catch (Throwable t) {
-                return "unreadable (" + t.getClass().getSimpleName() + ")";
+            if (needFront) {
+                double[] s = textureStats(previewFront);
+                if (s == null) return null;
+                if (worst == null || s[1] < worst[1]) worst = s;
             }
-            if (b == null) {
-                return "unreadable (no bitmap)";
-            }
-            fromTexture = true;
         }
+        if (worst == null) return null;
+        return String.format(java.util.Locale.US,
+                "mean=%.1f variance=%.1f %s", worst[0], worst[1],
+                worst[1] < 25.0 ? "flat — nothing is being displayed" : "camera image present");
+    }
+
+    /** [mean, variance] of a bitmap, or null if there is nothing to read. */
+    private double[] pixelStats(Bitmap b, boolean recycle) {
+        if (b == null || b.isRecycled()) return null;
         double sum = 0, sum2 = 0;
         int n = 0;
         try {
@@ -685,21 +727,29 @@ public class MainActivity extends Activity {
                 }
             }
         } finally {
-            // Only the TextureView copy is ours to free: lastSoftBitmap is
+            // Only the TextureView copy is ours to free: a soft bitmap is
             // the exact object the soft-preview ImageView is displaying, and
             // recycling it crashes the next draw ("trying to use a recycled
             // bitmap"). Soft bitmaps are reclaimed by GC when onFrame
             // replaces the reference.
-            if (fromTexture) b.recycle();
+            if (recycle) b.recycle();
         }
-        if (n == 0) {
-            return "unreadable (empty bitmap)";
-        }
+        if (n == 0) return null;
         double mean = sum / n;
-        double var = sum2 / n - mean * mean;
-        return String.format(java.util.Locale.US,
-                "mean=%.1f variance=%.1f %s", mean, var,
-                var < 25.0 ? "flat — nothing is being displayed" : "camera image present");
+        return new double[]{mean, sum2 / n - mean * mean};
+    }
+
+    /** [mean, variance] of what a TextureView is showing, or null if unreadable. */
+    private double[] textureStats(TextureView v) {
+        if (!surfaceReady(v)) return null;
+        Bitmap b;
+        try {
+            b = v.getBitmap(160, 90);
+        } catch (Throwable t) {
+            return null;
+        }
+        if (b == null) return null;
+        return pixelStats(b, true);
     }
 
     /**
@@ -799,33 +849,29 @@ public class MainActivity extends Activity {
      * so it is the fallback — but a fallback that is actually visible.
      */
     private void startSoftPreviewEngine() {
-        int slot = "front".equals(prefs.getString("mode", "back")) ? 1 : 0;
-        final ImageView target = slot == 0 ? softBack : softFront;
-        if (target == null) {
+        String mode = prefs.getString("mode", "back");
+        boolean needBack = !"front".equals(mode);
+        boolean needFront = !"back".equals(mode);
+        releaseSoftPreview();
+        // One reader per camera the mode requires, each with its own sink
+        // and its own slot. The old code attached a single reader to slot 0
+        // (back) in both mode, so softFront never received a frame and the
+        // front box went black once the pixel check flipped to this path —
+        // and the flip is one-way, so it stayed black for the session
+        // (S23 FE, 2026-12-05). Two readers cost ~2x one at ~5 fps each;
+        // acceptable for a fallback path.
+        if (needBack && softBack != null) {
+            startSoftSlot(0, softBack);
+        }
+        if (needFront && softFront != null) {
+            startSoftSlot(1, softFront);
+        }
+        if (softPreview == null && softPreviewFront == null) {
             previewError = "preview: the view is missing";
             render();
             return;
         }
-        releaseSoftPreview();
-        SoftPreview sp = new SoftPreview(1280, 720, new SoftPreview.Sink() {
-            @Override
-            public void onFrame(final Bitmap b) {
-                lastSoftBitmap = b;
-                ui.post(() -> {
-                    target.setImageBitmap(b);
-                    if (target.getVisibility() != View.VISIBLE) {
-                        target.setVisibility(View.VISIBLE);
-                    }
-                });
-            }
-
-            @Override
-            public void onGap(String why) {
-                android.util.Log.w("Pavise", "on-screen preview gap: " + why);
-            }
-        });
-        softPreview = sp;
-        attachPreview(slot, sp.surface());
+        final SoftPreview first = softPreview != null ? softPreview : softPreviewFront;
         final String cfgJson;
         try {
             JSONObject cfg = new JSONObject();
@@ -869,8 +915,8 @@ public class MainActivity extends Activity {
                     previewOn = started;
                     previewError = why;
                     try {
-                        PaviseLog.note("preview: on-screen path (ImageReader " + sp.width() + "x"
-                                + sp.height() + "), engine ok=" + started);
+                        PaviseLog.note("preview: on-screen path (ImageReader " + first.width()
+                                + "x" + first.height() + "), engine ok=" + started);
                     } catch (Throwable ignored) {
                     }
                     schedulePreviewPixelCheck();
@@ -880,33 +926,83 @@ public class MainActivity extends Activity {
         }, "pavise-preview-start").start();
     }
 
+    /** One soft-preview reader for one camera slot, with its own sink and bitmap. */
+    private void startSoftSlot(final int slot, final ImageView target) {
+        SoftPreview sp = new SoftPreview(1280, 720, new SoftPreview.Sink() {
+            @Override
+            public void onFrame(final Bitmap b) {
+                if (slot == 0) {
+                    lastSoftBitmap = b;
+                } else {
+                    lastSoftBitmapFront = b;
+                }
+                ui.post(() -> {
+                    target.setImageBitmap(b);
+                    if (target.getVisibility() != View.VISIBLE) {
+                        target.setVisibility(View.VISIBLE);
+                    }
+                });
+            }
+
+            @Override
+            public void onGap(String why) {
+                android.util.Log.w("Pavise", "on-screen preview gap: " + why);
+            }
+        });
+        if (slot == 0) {
+            softPreview = sp;
+        } else {
+            softPreviewFront = sp;
+        }
+        attachPreview(slot, sp.surface());
+    }
+
     private void releaseSoftPreview() {
-        if (softPreview == null) {
+        boolean hadBack = softPreview != null;
+        boolean hadFront = softPreviewFront != null;
+        if (!hadBack && !hadFront) {
             // Nothing to release — and no detach: detaching an already
             // empty slot marked the recording session dirty and rebuilt
             // it once a second (S23 FE, 2026-12-02).
             return;
         }
-        try {
-            softPreview.release();
-        } catch (Throwable ignored) {
+        if (hadBack) {
+            try {
+                softPreview.release();
+            } catch (Throwable ignored) {
+            }
+            softPreview = null;
+            lastSoftBitmap = null;
         }
-        softPreview = null;
-        lastSoftBitmap = null;
-        // The reader's surface was attached to PreviewCtl when the soft
+        if (hadFront) {
+            try {
+                softPreviewFront.release();
+            } catch (Throwable ignored) {
+            }
+            softPreviewFront = null;
+            lastSoftBitmapFront = null;
+        }
+        // Each reader's surface was attached to PreviewCtl when the soft
         // preview started; closing the reader does not detach it. A dead
         // window left in the slot makes the recording session's
         // createCaptureSession fail for that camera (S23 FE, 2026-12-02:
         // back camera rejected x6 after the PR #10 preview fix stopped
         // the TextureView listener overwriting it with a live surface).
-        // Detach here — the reader is really gone — so the next session
-        // is built without it. While the reader is alive its surface
-        // stays attached, so the recording session feeds the on-screen
-        // preview while recording.
-        try {
-            int slot = "front".equals(prefs.getString("mode", "back")) ? 1 : 0;
-            attachPreview(slot, null);
-        } catch (Throwable ignored) {
+        // Detach each slot that had a reader — the reader is really gone
+        // — so the next session is built without it. While a reader is
+        // alive its surface stays attached, so the recording session feeds
+        // the on-screen preview while recording.
+        if (hadBack) {
+            try {
+                attachPreview(0, null);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (hadFront) {
+            try {
+                attachPreview(1, null);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -932,11 +1028,12 @@ public class MainActivity extends Activity {
         // (S23 FE, 2026-12-03).
         lastPreviewAttempt = 0;
         // Stop the native preview engine so the recorder can open the
-        // cameras. The SoftPreview reader is deliberately left in place:
-        // its surface stays attached in PreviewCtl, so the recording
-        // session feeds the on-screen preview while recording instead of
-        // freezing it. It is released when a new soft preview starts or
-        // the Activity is destroyed.
+        // cameras. The SoftPreview readers are deliberately left in place:
+        // their surfaces stay attached in PreviewCtl, so the recording
+        // session feeds the on-screen previews while recording instead of
+        // freezing them — both cameras in both mode, not just the back.
+        // They are released when a new soft preview starts or the Activity
+        // is destroyed.
         // The stop runs off the UI thread and is NOT joined here. Joining
         // waited up to 1.5 s on the UI thread on every tick while recording,
         // and the Start path already waits 350 ms before beginning recording
@@ -1087,6 +1184,11 @@ public class MainActivity extends Activity {
         applyBoxLp(previewLeftLp, stacked, narrow, boxW, boxH, true);
         applyBoxLp(previewRightLp, stacked, narrow, boxW, boxH, false);
         previewRow.requestLayout();
+        // The boxes just changed size: re-assert the transforms after this
+        // layout pass, or the picture keeps the matrix computed for the old
+        // size and no longer fills the box (same pairing
+        // onConfigurationChanged already uses).
+        previewRow.post(this::applyPreviewTransforms);
     }
 
     private void applyBoxLp(LinearLayout.LayoutParams lp, boolean stacked, boolean narrow,
@@ -1135,7 +1237,17 @@ public class MainActivity extends Activity {
      * instead of squeezed.
      */
     private void applyPreviewTransform(TextureView v) {
-        if (v == null || v.getVisibility() != View.VISIBLE) return;
+        if (v == null) return;
+        if (v.getVisibility() != View.VISIBLE) {
+            // Hidden now — retry once it appears, so a resize that landed
+            // while the box was hidden does not leave a stale matrix
+            // behind. One shot only: re-posting would loop while the box
+            // stays hidden (single-camera mode).
+            if (v.isAttachedToWindow()) v.post(() -> {
+                if (v.getVisibility() == View.VISIBLE) applyPreviewTransform(v);
+            });
+            return;
+        }
         // Re-assert the buffer size after every layout: TextureView resets
         // its SurfaceTexture's default buffer size to the view size on every
         // size change, and the native side fixes the geometry at session
@@ -1469,15 +1581,29 @@ public class MainActivity extends Activity {
 
             try {
                 JSONObject st = new JSONObject(NativeBridge.nativeStatus());
+                // The engine counters are the live session: they reset when
+                // the engine stops, so idle they read 0 while RECENT lists
+                // clips on disk. When idle show the disk counts
+                // refreshRecent cached from the same file list RECENT
+                // shows, so the tiles and RECENT can never disagree
+                // (S23 FE, 2026-12-05: "0 batches · 0 MB" / "0 CLIPS"
+                // next to three thumbnails). While recording the live
+                // session is the truth. Before the first refresh
+                // completes, fall back to the engine stats.
+                long segments = st.optLong("segments", 0);
                 long mb = st.optLong("bytes", 0) / (1024 * 1024);
+                if (!rec && diskClips >= 0) {
+                    segments = diskClips;
+                    mb = diskBytes / (1024 * 1024);
+                }
                 long lockedClips = st.optLong("locked", 0);
                 String recovered = DashcamService.recoveredNote;
                 subText.setText("Keeping the last " + prefs.getInt("retention", 15) + " min  ·  "
-                        + st.optLong("segments", 0) + " batches  ·  " + mb + " MB"
+                        + segments + " batches  ·  " + mb + " MB"
                         + (lockedClips > 0 ? "  ·  " + lockedClips + " locked" : "")
                         + (recovered.isEmpty() ? "" : "  ·  " + recovered));
                 if (clipsTile != null) {
-                    clipsTile.setText(String.valueOf(st.optLong("segments", 0)));
+                    clipsTile.setText(String.valueOf(segments));
                 }
                 if (freeTile != null) {
                     try {
