@@ -353,6 +353,51 @@ pub fn rotation_kind(frames: u64, wall_age: Duration, span_us: i64, seg_us: i64)
     }
 }
 
+/// The preview window size for one camera: the buffer the camera squeezes its
+/// 16:9 image into, so it must be 16:9 itself.
+///
+/// The size used to be whatever the TextureView measured at session-build
+/// time: the view's `SurfaceTexture` buffer follows the view
+/// (`TextureView.onSizeChanged` sets it to the view size, and the app's
+/// listener only restores 1280x720 afterwards), the two cameras build their
+/// sessions at different moments while the layout is still settling, and a
+/// width and a height from different layout passes can even disagree
+/// (S23 FE, 2026-12-05: front 1280x720 vs back 1068x601 in one run, both
+/// 1068x601 in another, back-only 967x608 — 1.590, not 16:9 — so the footage
+/// came out stretched and the two previews rendered differently). The
+/// recording path now fixes the geometry before every session build instead
+/// of trusting the view, and this is the size it fixes it to: 1280x720 when
+/// the camera advertises it, else the largest advertised 16:9 size, else
+/// 1280x720 anyway — a size the HAL does not support makes `Session::build`
+/// fall back to encoder-only, which is the documented behaviour, rather
+/// than recording a stretched preview.
+pub fn preview_target_size(advertised: &[(i32, i32)]) -> (i32, i32) {
+    const WANT: (i32, i32) = (1280, 720);
+    if advertised.contains(&WANT) {
+        return WANT;
+    }
+    let mut best: Option<(i32, i32)> = None;
+    for &(w, h) in advertised {
+        if w > 0 && h > 0 && w * 9 == h * 16 {
+            let area = w as i64 * h as i64;
+            if best.map_or(true, |(bw, bh)| area > bw as i64 * bh as i64) {
+                best = Some((w, h));
+            }
+        }
+    }
+    best.unwrap_or(WANT)
+}
+
+/// Whether an encoder output buffer is a keyframe (`AMEDIACODEC_BUFFER_FLAG_
+/// KEY_FRAME` = 1). A segment must open on one: the probe consumes the
+/// encoder's initial keyframe, so a segment that opens on the first P-frame
+/// and closes before the next keyframe (1 s interval) holds only P-frames —
+/// tens of bytes each for a static scene — and no sync sample (S23 FE,
+/// 2026-12-05: a 1.2 s recording closed a 0 kB front segment with 26 frames).
+pub fn is_key_frame(flags: i32) -> bool {
+    flags & 1 != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +670,41 @@ mod tests {
             rotation_kind(1800, Duration::from_secs(60), 60_000_000, 60_000_000),
             RotationKind::Rotate
         );
+    }
+
+    #[test]
+    fn preview_target_size_prefers_720p() {
+        assert_eq!(
+            preview_target_size(&[(1920, 1080), (1280, 720), (640, 480)]),
+            (1280, 720)
+        );
+    }
+
+    #[test]
+    fn preview_target_size_largest_16_9_when_no_720p() {
+        // No 1280x720 advertised: the largest 16:9 size, still 16:9.
+        assert_eq!(
+            preview_target_size(&[(1920, 1080), (640, 480)]),
+            (1920, 1080)
+        );
+        assert_eq!(preview_target_size(&[(960, 540), (640, 480)]), (960, 540));
+    }
+
+    #[test]
+    fn preview_target_size_falls_back_to_720p() {
+        // Nothing advertised, or no 16:9 size at all: 1280x720, and
+        // Session::build falls back to encoder-only if the HAL rejects it.
+        assert_eq!(preview_target_size(&[]), (1280, 720));
+        assert_eq!(preview_target_size(&[(640, 480)]), (1280, 720));
+    }
+
+    #[test]
+    fn is_key_frame_reads_the_flag() {
+        // AMEDIACODEC_BUFFER_FLAG_KEY_FRAME = 1; CODEC_CONFIG = 2.
+        assert!(is_key_frame(1));
+        assert!(is_key_frame(1 | 2));
+        assert!(!is_key_frame(0));
+        assert!(!is_key_frame(2));
     }
 
     #[test]
