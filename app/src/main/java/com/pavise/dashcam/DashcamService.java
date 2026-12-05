@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.os.Build;
@@ -130,12 +131,25 @@ public class DashcamService extends Service {
             return START_STICKY;
         }
 
-        retention = intent != null ? intent.getIntExtra("retention", 15) : 15;
-        String mode = intent != null ? intent.getStringExtra("mode") : "back";
-        String lens = intent != null ? intent.getStringExtra("lens") : "normal";
-        boolean audio = intent == null || intent.getBooleanExtra("audio", true);
-        segment = intent != null ? Math.max(5, intent.getIntExtra("segment", 60)) : 60;
-        int maxAge = intent != null ? intent.getIntExtra("max_age_days", 0) : 0;
+        // A START_STICKY restart carries a null intent, and a start may not
+        // carry every extra: fall back to the user's saved settings, not the
+        // hardcoded defaults, or a reclaimed service silently resumes
+        // back-only with a 15-minute loop.
+        SharedPreferences prefs = getSharedPreferences(Storage.PREFS, MODE_PRIVATE);
+        retention = intent != null ? intent.getIntExtra("retention", prefs.getInt("retention", 15))
+                : prefs.getInt("retention", 15);
+        String mode = intent != null ? intent.getStringExtra("mode") : null;
+        if (mode == null) mode = prefs.getString("mode", "back");
+        String lens = intent != null ? intent.getStringExtra("lens") : null;
+        if (lens == null) lens = prefs.getString("lens", "normal");
+        boolean audio = intent == null || !intent.hasExtra("audio")
+                ? prefs.getBoolean("audio", true) : intent.getBooleanExtra("audio", true);
+        segment = intent != null
+                ? Math.max(5, intent.getIntExtra("segment", prefs.getInt("segment", 60)))
+                : Math.max(5, prefs.getInt("segment", 60));
+        int maxAge = intent != null
+                ? intent.getIntExtra("max_age_days", prefs.getInt("max_age_days", 0))
+                : prefs.getInt("max_age_days", 0);
         if (mode == null) mode = "back";
         if (lens == null) lens = "normal";
 
@@ -178,6 +192,9 @@ public class DashcamService extends Service {
         recAudio = audio;
         recMaxAge = maxAge;
         wantRecording = true;
+        // The boot notification only fires when a recording was in progress;
+        // BootReceiver reads this, so it is set here and cleared in stopRecording().
+        prefs.edit().putBoolean("was_recording", true).apply();
         waiting = false;
         thermalNote = "";
         // Whoever held the camera for the live preview has to let go first. Two
@@ -368,8 +385,7 @@ public class DashcamService extends Service {
             }
             // Surface any .part files the engine stashed on this start, so
             // the main screen can say so instead of silently keeping them.
-            // (MainActivity wiring is a follow-up: read recoveredNote in
-            // render(), next to thermalNote/audioNote.)
+            // (MainActivity.render() reads recoveredNote into subText.)
             try {
                 org.json.JSONObject st = new org.json.JSONObject(NativeBridge.nativeStatus());
                 int n = st.optInt("recovered_parts", 0);
@@ -591,10 +607,13 @@ public class DashcamService extends Service {
             if (c == null) return;
             while (c.moveToNext()) {
                 String name = c.getString(1);
+                // Only Pavise's own finished recordings: the user may have
+                // pointed this folder at their own videos, photos or
+                // documents, and the prune must never delete those.
+                if (name == null || !name.startsWith("PAVISE_") || !name.endsWith(".mp4")) continue;
                 // Locked clips are the ones that matter: never prune them, or the
                 // impact lock would be undone the moment the window rolls over.
-                if (name != null && name.contains("_lock")) continue;
-                if (name != null && name.endsWith(".part")) continue;
+                if (name.contains("_lock")) continue;
                 rows.add(new String[]{c.getString(0), c.getString(2)});
             }
             c.close();
@@ -605,7 +624,11 @@ public class DashcamService extends Service {
                 return Long.compare(x, y);
             });
 
-            int keep = (retention * 60) / Math.max(5, segment) + 1;
+            // keep counts files, and both mode writes two files per segment
+            // (front + back); without the factor the window keeps half the
+            // retention the user asked for.
+            int keep = ((retention * 60) / Math.max(5, segment) + 1)
+                    * ("both".equals(recMode) ? 2 : 1);
             while (rows.size() > keep) {
                 String[] oldest = rows.remove(0);
                 DocumentsContract.deleteDocument(cr,
@@ -664,6 +687,8 @@ public class DashcamService extends Service {
     private void stopRecording() {
         waiting = false;
         migrating = false;
+        getSharedPreferences(Storage.PREFS, MODE_PRIVATE)
+                .edit().putBoolean("was_recording", false).apply();
         stopThermalWatch();
         if (impact != null) {
             impact.stop();

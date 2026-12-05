@@ -692,6 +692,21 @@ if [ "${CLOSED:-0}" -lt 1 ]; then
   NOFRAME_FAIL=1
   FAIL=1
 fi
+# A closed segment under 100 kB means the muxer accepted frames but wrote
+# almost nothing — the directory-size check cannot see it, because other
+# segments make the total look healthy. Closed segments in this run are
+# 60 s batches or long partials on a moving test pattern, so 100 kB is far
+# below any healthy value and far above zero.
+SMALL_SEGS=$(cat pavise-recording.txt pavise-stopped.txt 2>/dev/null \
+  | grep -o "closed PAVISE_[^ ]* ([0-9]* kB" | sed 's/.*(\([0-9]*\) kB/\1/' \
+  | awk '$1 < 100' | wc -l | tr -d ' ')
+echo "closed segments under 100 kB: ${SMALL_SEGS:-0}"
+if [ "${SMALL_SEGS:-0}" -gt 0 ]; then
+  echo "FAIL: a closed segment is under 100 kB — the muxer wrote almost nothing"
+  grep -h "closed PAVISE_" pavise-recording.txt pavise-stopped.txt 2>/dev/null | tail -3
+  NOFRAME_FAIL=1
+  FAIL=1
+fi
 # Audio is on by default, so a segment without the AAC track is a regression, not a setting.
 # MediaMuxer fixes its track list at start(), which makes this easy to lose silently.
 if ! echo "$TRACKS" | grep -q "video+audio"; then

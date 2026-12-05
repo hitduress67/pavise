@@ -43,6 +43,9 @@ public class SettingsActivity extends Activity {
     private TextView retentionBtn, batchBtn, autoDeleteBtn, batteryBtn, pinBtn, thermalRow, keepBtn;
     private TextView powerHint;
     private TextView locName, locPath, locPath2, locFree, filesCount, filesNewest;
+    // Kept so onRequestPermissionsResult() can sync the switches with the
+    // prefs actually written: build() runs once, render() never touches them.
+    private Ui.Segmented segTs, segGps;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -134,9 +137,10 @@ public class SettingsActivity extends Activity {
         Ui.Segmented segTs = new Ui.Segmented(this, new String[]{"Off", "On"},
                 prefs.getBoolean("timestamp_overlay", false) ? 1 : 0,
                 i -> prefs.edit().putBoolean("timestamp_overlay", i == 1).apply());
+        this.segTs = segTs;
         addTop(rec, segTs, 8);
         TextView tsHint = Ui.text(this,
-                "Burns the date and time into the video once the compositing pass lands. Off by default; takes effect on the next recording.",
+                "Burns the date and time into the video. Off by default; takes effect on the next recording.",
                 10f, Ui.DIM);
         tsHint.setPadding(0, Ui.dp(this, 8), 0, 0);
         rec.addView(tsHint);
@@ -166,6 +170,7 @@ public class SettingsActivity extends Activity {
                         }
                         render();
                     });
+            this.segGps = segGps;
             addTop(rec, segGps, 8);
             TextView gpsHint = Ui.text(this,
                     "Burns your speed and coordinates into the video, next to the time. Uses GPS only while recording, and turns the timestamp on with it. Off by default; takes effect on the next recording.",
@@ -663,8 +668,17 @@ public class SettingsActivity extends Activity {
                 prefs.edit().putBoolean("gps_stamp", true)
                         .putBoolean("timestamp_overlay", true).apply();
             }
-            // Denied: the prefs never changed, so render() flips the
-            // switch back to Off instead of leaving it on with no data.
+            // Denied: the prefs never changed, so the switch must be synced
+            // back to Off instead of leaving it on with no data; granted:
+            // the timestamp switch must show On, since granting turns the
+            // timestamp on with the GPS stamp. render() never touches the
+            // segmented controls, so sync them here.
+            if (segGps != null) {
+                segGps.setSelected(prefs.getBoolean("gps_stamp", false) ? 1 : 0, false);
+            }
+            if (segTs != null) {
+                segTs.setSelected(prefs.getBoolean("timestamp_overlay", false) ? 1 : 0, false);
+            }
             render();
         }
     }
@@ -728,6 +742,12 @@ public class SettingsActivity extends Activity {
             }
             files.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
             for (File f : files) {
+                // Recordings only, same predicate as RecordingsActivity: the
+                // directory also holds pavise.log, ui.log, live .mp4.part
+                // files and .idx sidecars, which are not clips and must not
+                // be offered Play / Share / Delete or counted in a merge.
+                String n = f.getName();
+                if (!n.endsWith(".mp4") || n.endsWith(".part")) continue;
                 Item it = new Item();
                 it.file = f;
                 it.name = f.getName();

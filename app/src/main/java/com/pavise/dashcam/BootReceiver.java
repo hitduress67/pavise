@@ -46,6 +46,10 @@ public class BootReceiver extends BroadcastReceiver {
 
         SharedPreferences p = c.getSharedPreferences(Storage.PREFS, Context.MODE_PRIVATE);
         if (!p.getBoolean("autostart", false)) return;
+        // Only when a recording was in progress: after a boot or an update
+        // where nothing was recording, the notification is noise (and after
+        // an update the "stopped after the restart" wording is wrong).
+        if (!p.getBoolean("was_recording", false)) return;
 
         // Notification only: do not attempt startForegroundService() here.
         // See the class comment. The tap resumes from the foreground.

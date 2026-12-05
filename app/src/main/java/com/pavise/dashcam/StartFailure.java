@@ -56,7 +56,13 @@ final class StartFailure {
         last = what;
         try {
             synchronized (LOCK) {
-                FileWriter w = new FileWriter(new File(c.getFilesDir(), FILE), true);
+                File f = new File(c.getFilesDir(), FILE);
+                // Keep it small: this is a note, not a journal.
+                if (f.length() > 32 * 1024) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+                FileWriter w = new FileWriter(f, true);
                 try {
                     String stamp = new SimpleDateFormat("dd MMM HH:mm:ss", Locale.US)
                             .format(new Date());

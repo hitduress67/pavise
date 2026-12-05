@@ -1,15 +1,27 @@
 //! Merge recorded batches into a single MP4 (remux, no re-encode).
 //!
-//! Track layout is deterministic because this app writes the files: video is
-//! track 0 and audio (when present) is track 1, so no MIME sniffing is needed.
-use std::ffi::CString;
+//! Tracks are matched by MIME type (`video/avc`, `audio/mp4a-latm`), not by
+//! index: the first batch may be a front-camera clip with no audio track, so
+//! track order cannot be trusted.
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::os::raw::c_char;
 
 use ndk_sys::*;
 
 const NO_TRACK: usize = usize::MAX;
 const FILLER_US: i64 = 33_000; // ~1 frame gap inserted between batches
+
+/// MIME type of a track format, e.g. "video/avc" or "audio/mp4a-latm".
+unsafe fn track_mime(fmt: *mut AMediaFormat) -> String {
+    let mut out: *const c_char = std::ptr::null();
+    if AMediaFormat_getString(fmt, AMEDIAFORMAT_KEY_MIME, &mut out) && !out.is_null() {
+        CStr::from_ptr(out).to_string_lossy().into_owned()
+    } else {
+        String::new()
+    }
+}
 
 /// Concatenate `inputs` (in order) into `out_path`. Returns bytes written.
 pub unsafe fn merge(inputs: &[String], out_path: &str) -> Result<u64, String> {
@@ -23,20 +35,28 @@ pub unsafe fn merge(inputs: &[String], out_path: &str) -> Result<u64, String> {
         return Err("muxer create failed".into());
     }
 
-    // Tracks come from the first batch; every batch shares the encoder settings.
+    // Output tracks are created from the first input that has each kind: a
+    // front-camera clip carries no audio, so taking tracks from inputs[0] by
+    // index left a_out unset and dropped every later batch's audio silently.
+    // Every batch shares the encoder settings, so the first of each kind is
+    // representative.
     let mut v_out = NO_TRACK;
     let mut a_out = NO_TRACK;
-    {
-        let first = CString::new(inputs[0].clone()).map_err(|_| "bad path".to_string())?;
+    for path in inputs {
+        if v_out != NO_TRACK && a_out != NO_TRACK {
+            break;
+        }
+        let c = match CString::new(path.clone()) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
         let ex = AMediaExtractor_new();
         if ex.is_null() {
-            AMediaMuxer_delete(muxer);
-            return Err("extractor create failed".into());
+            continue;
         }
-        if AMediaExtractor_setDataSource(ex, first.as_ptr()).0 != 0 {
+        if AMediaExtractor_setDataSource(ex, c.as_ptr()).0 != 0 {
             AMediaExtractor_delete(ex);
-            AMediaMuxer_delete(muxer);
-            return Err("cannot read first recording".into());
+            continue;
         }
         let n = AMediaExtractor_getTrackCount(ex);
         for i in 0..n {
@@ -44,15 +64,23 @@ pub unsafe fn merge(inputs: &[String], out_path: &str) -> Result<u64, String> {
             if fmt.is_null() {
                 continue;
             }
-            let t = AMediaMuxer_addTrack(muxer, fmt);
-            if t >= 0 {
-                if i == 0 {
-                    v_out = t as usize;
-                } else if i == 1 {
-                    a_out = t as usize;
-                }
+            let mime = track_mime(fmt);
+            let want = (mime == "video/avc" && v_out == NO_TRACK)
+                || (mime == "audio/mp4a-latm" && a_out == NO_TRACK);
+            if !want {
+                AMediaFormat_delete(fmt);
+                continue;
             }
+            let t = AMediaMuxer_addTrack(muxer, fmt);
             AMediaFormat_delete(fmt);
+            if t < 0 {
+                continue;
+            }
+            if mime == "video/avc" {
+                v_out = t as usize;
+            } else {
+                a_out = t as usize;
+            }
         }
         AMediaExtractor_delete(ex);
     }
@@ -88,9 +116,15 @@ pub unsafe fn merge(inputs: &[String], out_path: &str) -> Result<u64, String> {
         let n = AMediaExtractor_getTrackCount(ex);
         let mut map: Vec<usize> = vec![NO_TRACK; n];
         for (i, slot) in map.iter_mut().enumerate() {
-            *slot = if i == 0 {
+            let fmt = AMediaExtractor_getTrackFormat(ex, i);
+            if fmt.is_null() {
+                continue;
+            }
+            let mime = track_mime(fmt);
+            AMediaFormat_delete(fmt);
+            *slot = if mime == "video/avc" {
                 v_out
-            } else if i == 1 {
+            } else if mime == "audio/mp4a-latm" {
                 a_out
             } else {
                 NO_TRACK

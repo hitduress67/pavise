@@ -709,13 +709,26 @@ impl Seg {
         stats.note_closed(&path);
         let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         log::info(&format!(
-            "closed {} ({} kB, {} frames, {:.1}s wall{})",
+            "closed {} ({} kB, {} bytes, {} frames, {:.1}s wall{})",
             path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
             bytes / 1024,
+            bytes,
             self.frames,
             self.opened_at.elapsed().as_secs_f64(),
             if path.to_string_lossy().contains("_lock") { ", locked" } else { "" }
         ));
+        // Integer kB hid whether a "0 kB" close was an empty file or just
+        // under a kilobyte; warn on a suspiciously small segment so the
+        // next report is judgeable (a near-static dark scene can
+        // legitimately be small).
+        if bytes < 4096 {
+            log::warn(&format!(
+                "closed {} is only {} bytes over {} frames",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                bytes,
+                self.frames
+            ));
+        }
         if let Ok(mut g) = stats.last_file.lock() {
             *g = path
                 .file_name()
