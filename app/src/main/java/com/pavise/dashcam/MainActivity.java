@@ -1084,44 +1084,63 @@ public class MainActivity extends Activity {
 
     private void applyBoxLp(LinearLayout.LayoutParams lp, boolean stacked, boolean narrow,
                              int boxW, int boxH, boolean left) {
+        // Absolute width AND height in every case. A weight-based width is
+        // decided at measure time by the row, while the height is the
+        // absolute computed boxH — if the row width at measure time differs
+        // from the row width at compute time (rotation: layoutPreviewBoxes
+        // runs on the old measurements, then posts a re-run; a mode change;
+        // first layout), the view is not 16:9, and the camera squeezes its
+        // 16:9 image into the buffer TextureView sizes from it (S23 FE,
+        // 2026-12-05: a 967x608 preview target — 1.590, not 16:9 — stretched
+        // footage). A stale computation still yields a 16:9 box with
+        // absolute sizes, just sized for the old orientation until the
+        // posted re-run corrects it. The widths still add up: side by side
+        // boxW is (rowW - gap) / 2 with a 4 dp inner margin each, stacked
+        // boxW is the row width, and a narrowed box is centred by the row
+        // gravity (set with narrow in layoutPreviewBoxes).
+        lp.width = boxW;
+        lp.weight = 0;
+        lp.height = boxH;
         if (stacked) {
-            // Height-capped (narrow) stacked boxes keep 16:9: a full-width
-            // box at the capped height would be wider than 16:9 and the
-            // transform would crop the picture again. The row gravity
-            // (CENTER_HORIZONTAL, set with narrow) centres them.
-            lp.width = narrow ? boxW : LinearLayout.LayoutParams.MATCH_PARENT;
-            lp.weight = 0;
             lp.leftMargin = 0;
             lp.rightMargin = 0;
             lp.topMargin = left ? 0 : Ui.dp(this, 4);
             lp.bottomMargin = left ? Ui.dp(this, 4) : 0;
         } else if (narrow) {
-            lp.width = boxW;
-            lp.weight = 0;
             lp.leftMargin = 0;
             lp.rightMargin = 0;
             lp.topMargin = 0;
             lp.bottomMargin = 0;
         } else {
-            lp.width = 0;
-            lp.weight = 1f;
             lp.leftMargin = left ? 0 : Ui.dp(this, 4);
             lp.rightMargin = left ? Ui.dp(this, 4) : 0;
             lp.topMargin = 0;
             lp.bottomMargin = 0;
         }
-        lp.height = boxH;
     }
 
     /**
      * A TextureView stretches its buffer to fill the view by default. The boxes
-     * are sized 16:9 by layoutPreviewBoxes, so this is the identity up to a
-     * pixel of rounding — it stays as a guard, so a box that is not exactly
-     * 16:9 still shows the picture undistorted (centre-crop) instead of
-     * squeezed.
+     * are sized 16:9 by layoutPreviewBoxes and the buffer is fixed at 1280x720
+     * (native geometry set at session build, re-asserted here), so this is the
+     * identity up to a pixel of rounding — it stays as a guard, so a box that
+     * is not exactly 16:9 still shows the picture undistorted (centre-crop)
+     * instead of squeezed.
      */
     private void applyPreviewTransform(TextureView v) {
         if (v == null || v.getVisibility() != View.VISIBLE) return;
+        // Re-assert the buffer size after every layout: TextureView resets
+        // its SurfaceTexture's default buffer size to the view size on every
+        // size change, and the native side fixes the geometry at session
+        // build — but a layout pass between the two leaves the buffer at the
+        // view size, and the camera then squeezes its 16:9 image into it
+        // (S23 FE, 2026-12-05: a 967x608 preview target stretched the
+        // footage). Same size is a no-op; a changed size is restored before
+        // the camera allocates more buffers at it.
+        SurfaceTexture st = v.getSurfaceTexture();
+        if (st != null) {
+            st.setDefaultBufferSize(1280, 720);
+        }
         int vw = v.getWidth(), vh = v.getHeight();
         if (vw <= 0 || vh <= 0) {
             // Not laid out yet — retry once it has a size. A detached view

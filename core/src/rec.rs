@@ -1257,43 +1257,20 @@ fn ensure_space(dir: &Path, keep: usize, tag: &str, max_age_days: u32, stats: &S
 /// Drain (and drop) encoder output already queued before a session
 /// switch, without counting frames or opening segments.
 ///
-/// The probe phase leaves direct-path frames in the encoder's output
-/// queue; the compositor then stamps frames with the camera timestamp,
-/// and the two regimes disagree about the PTS base. A segment opened on
-/// a leftover direct frame rotates the moment the first composited frame
-/// arrives — its PTS jumps by far more than a segment length — leaving a
-/// 0 kB stub as the run's first file (S23 FE, 2026-12-02). Dropping the
-/// leftovers makes the first segment start clean on composited frames.
-/// Bounded and timeout-0, so it cannot stall the start.
-///
-/// The output format is recorded into `vfmt`: the format-change event
-/// is one-shot, and if the drain eats it without recording the format,
-/// pump_video never learns the format and silently drops every frame
-/// (vfmt stays null) — zero segments with no error anywhere (API 36
-/// emulator, 2026-12-02).
-unsafe fn drain_encoder_output(
-    codec: *mut AMediaCodec,
-    vfmt: &mut *mut AMediaFormat,
-) -> usize {
-    let mut dropped = 0usize;
-    for _ in 0..64 {
-        let mut info: AMediaCodecBufferInfo = std::mem::zeroed();
-        let idx = AMediaCodec_dequeueOutputBuffer(codec, &mut info, 0);
-        if idx >= 0 {
-            AMediaCodec_releaseOutputBuffer(codec, idx as usize, false);
-            dropped += 1;
-        } else if idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED as isize {
-            *vfmt = AMediaCodec_getOutputFormat(codec);
-            if !vfmt.is_null() {
-                log::info("encoder output format ready");
-            }
-            // Keep draining: frames may already be queued behind it.
-        } else {
-            // -1: queue empty. -3: try again later — nothing queued.
-            break;
-        }
-    }
-    dropped
+/// Ask the encoder for a keyframe at the next frame, so the segment that
+/// opens next starts on one. Best effort: ignored by codecs that do not
+/// honour it. The key is a plain string so no API-31 symbol is referenced
+/// (minSdk 26). The timestamp path used to do this only after the compositor
+/// switch, for the same reason — a segment that opens on a P-frame shows
+/// garbage until the next keyframe — but the direct path has the same hole,
+/// so it is asked once before the recording loop starts and once at every
+/// rotation instead.
+unsafe fn request_keyframe(codec: *mut AMediaCodec) {
+    let key = CString::new("request-sync").unwrap_or_else(|_| CString::new("").unwrap());
+    let fmt = AMediaFormat_new();
+    AMediaFormat_setInt32(fmt, key.as_ptr(), 0);
+    let _ = AMediaCodec_setParameters(codec, fmt);
+    AMediaFormat_delete(fmt);
 }
 
 unsafe fn pump_video(
@@ -1352,6 +1329,19 @@ unsafe fn pump_video(
                 // healthy pipeline dead: it tore down working sessions and retried for 32 s.
                 stats.add_frame(tag);
                 if seg.is_none() && allow_open {
+                    // A segment opens on a keyframe or not at all. The probe
+                    // consumed the encoder's initial keyframe, so a segment
+                    // that opens on the first P-frame and closes before the
+                    // next keyframe (1 s interval) holds only P-frames — tens
+                    // of bytes each for a static scene — and no sync sample
+                    // (S23 FE, 2026-12-05: a 1.2 s recording closed a 0 kB
+                    // front segment with 26 frames). A frame that is not a
+                    // keyframe is dropped here; the recording loop asks for
+                    // a keyframe before it starts, so the wait is one frame.
+                    if !crate::util::is_key_frame(info.flags as i32) {
+                        AMediaCodec_releaseOutputBuffer(codec, idx, false);
+                        continue;
+                    }
                     // A segment needs both track formats up front; the video format
                     // arrives first, so audio is safe to attach once `afmt` is known.
                     *seg = Seg::open(*vfmt, afmt, dir, tag, stats.protect_gen.load(Ordering::Acquire));
@@ -1425,7 +1415,14 @@ unsafe fn pump_video(
                                 if let Some(done) = seg.take() {
                                     done.close(stats);
                                 }
-                                *seg = Seg::open(*vfmt, afmt, dir, tag, stats.protect_gen.load(Ordering::Acquire));
+                                // Do not open the next segment here: it must
+                                // open on a keyframe (see the gate above), so
+                                // leave it closed and ask for one — the next
+                                // frame opens it. Opening on the next P-frame
+                                // instead would repeat the 0 kB segment: a
+                                // segment that starts mid-GOP shows garbage
+                                // until the next keyframe.
+                                request_keyframe(codec);
                                 sweep(dir, cfg.keep_segments(), tag, cfg.max_age_days);
                                 if !ensure_space(dir, cfg.keep_segments(), tag, cfg.max_age_days, stats) {
                                     AMediaCodec_releaseOutputBuffer(codec, idx, false);
@@ -1527,6 +1524,11 @@ struct Session {
     /// device-lost flag is per camera, so the session must know which bit
     /// to watch in wait_ready / wait_closed.
     slot: u8,
+    /// The preview window's buffer size, fixed at 16:9 (see
+    /// `crate::util::preview_target_size`). Kept so a rebuild after a
+    /// preview change re-asserts the same geometry instead of trusting
+    /// whatever the view measured in the meantime.
+    preview_size: (i32, i32),
     /// Contexts of sessions closed by `rebuild`. `ACameraCaptureSession_close`
     /// is asynchronous: the camera may still deliver onClosed/onReady for a
     /// closed session after `close()` returns, and those callbacks hold a
@@ -1536,6 +1538,33 @@ struct Session {
     /// and could read freed memory. Retired contexts stay alive as long
     /// as this `Session` lives.
     retired_ctxs: Vec<Box<SessionCtx>>,
+}
+
+/// Fix a preview window's buffer geometry to a constant 16:9 size before
+/// the camera configures it as a stream.
+///
+/// The window is a TextureView's SurfaceTexture, and TextureView resets its
+/// default buffer size to the view size on every layout change — so the
+/// geometry used to be whatever the view measured at session-build time
+/// (S23 FE, 2026-12-05: front 1280x720 vs back 1068x601 in one run, both
+/// 1068x601 in another, back-only 967x608 — 1.590, not 16:9 — and the camera
+/// squeezed its 16:9 image into it, so the footage came out stretched and
+/// the two previews rendered differently). Asserting the geometry here, at
+/// every build and rebuild, is what makes the preview stream 1280x720 on
+/// both cameras in every run. The format is read back and passed through
+/// (0 keeps it) so the call never changes the pixel format — only the size.
+unsafe fn set_preview_geometry(win: *mut ANativeWindow, size: (i32, i32)) {
+    if win.is_null() {
+        return;
+    }
+    let fmt = ANativeWindow_getFormat(win);
+    let r = ANativeWindow_setBuffersGeometry(win, size.0, size.1, if fmt <= 0 { 0 } else { fmt });
+    if r != 0 {
+        log::warn(&format!(
+            "preview window geometry {}x{} rejected (status {})",
+            size.0, size.1, r
+        ));
+    }
 }
 
 impl Session {
@@ -1555,8 +1584,9 @@ impl Session {
         preview_win: usize,
         template: ACameraDevice_request_template,
         slot: u8,
+        preview_size: (i32, i32),
     ) -> Option<Session> {
-        match Self::build_inner(dev, enc, preview_win, template, slot) {
+        match Self::build_inner(dev, enc, preview_win, template, slot, preview_size) {
             Some(s) => Some(s),
             None => {
                 if preview_win == 0 {
@@ -1565,7 +1595,7 @@ impl Session {
                 log::warn(
                     "session: createCaptureSession failed with a preview output — retrying encoder-only",
                 );
-                Self::build_inner(dev, enc, 0, template, slot)
+                Self::build_inner(dev, enc, 0, template, slot, preview_size)
             }
         }
     }
@@ -1576,6 +1606,7 @@ impl Session {
         preview_win: usize,
         template: ACameraDevice_request_template,
         slot: u8,
+        preview_size: (i32, i32),
     ) -> Option<Session> {
         let mut s = Session {
             container: std::ptr::null_mut(),
@@ -1592,6 +1623,7 @@ impl Session {
                 proved: AtomicBool::new(false),
             }),
             slot,
+            preview_size,
             retired_ctxs: Vec::new(),
         };
 
@@ -1610,6 +1642,10 @@ impl Session {
 
         let pv = preview_win as *mut ANativeWindow;
         if !pv.is_null() {
+            // Fix the geometry before the camera configures this window as
+            // a stream (see set_preview_geometry): without it the stream
+            // size is whatever the view measured, and the picture stretches.
+            set_preview_geometry(pv, preview_size);
             if ACaptureSessionOutput_create(pv, &mut s.pv_out).0 == 0
                 && ACaptureSessionOutputContainer_add(s.container, s.pv_out).0 == 0
             {
@@ -1817,7 +1853,7 @@ impl Session {
         // session's close instead of hammering a device that is still
         // tearing the previous session down.
         for attempt in 0..3 {
-            match Session::build(dev, enc, preview_win, self.template, self.slot) {
+            match Session::build(dev, enc, preview_win, self.template, self.slot, self.preview_size) {
                 Some(mut ns) => {
                     // Keep the old callback context alive (see `retired_ctxs`):
                     // the camera may still call onClosed/onReady on it after
@@ -2012,6 +2048,164 @@ fn repair_sweep(dir: &Path, stats: &Stats) {
     }
 }
 
+/// Try the timestamp compositor FIRST: build one capture session directly
+/// on the compositor's camera window, with a fresh RGBA encoder, and probe
+/// it the same way the direct path is probed. Returns the encoder, its
+/// input surface, the session, the size used, the output format and the
+/// compositor — or an error, in which case the caller falls through to the
+/// direct probe and the recording goes without a stamp. Nothing is left
+/// half-initialised on failure: the session is closed, the compositor is
+/// detached and stopped, and the encoder is stopped and deleted, so the
+/// direct probe starts from a clean slate.
+///
+/// The old flow probed direct first and switched to the compositor in
+/// Stage 2 (close the probe session, fresh encoder, EGL attach, rebuild):
+/// two session lifecycles, two preview freezes, and a PTS regime change
+/// mid-recording. One session from the start removes all three. The probe
+/// deadline here is 3 s, not the direct probe's 8 s: a compositor session
+/// has no reason to be slower than a direct one, and a silent one is broken
+/// — the direct probe gets its full budget instead of waiting here.
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_compositor_first(
+    cfg: &Cfg,
+    cam_id: &str,
+    tag: &str,
+    dir: &Path,
+    dev: *mut ACameraDevice,
+    preview: &PreviewCtl,
+    stats: &Stats,
+    stop: &AtomicBool,
+    preview_size: (i32, i32),
+) -> Result<
+    (
+        *mut AMediaCodec,
+        *mut ANativeWindow,
+        Session,
+        (i32, i32),
+        *mut AMediaFormat,
+        crate::gl::GlCompositor,
+    ),
+    String,
+> {
+    let slot = camera_slot(tag);
+    let (w, h) = crate::cams::pick_size(cam_id, cfg.width, cfg.height)
+        .unwrap_or((cfg.width, cfg.height));
+    let vm = crate::JAVA_VM.get().ok_or("no JavaVM captured")?;
+    let mut g = crate::gl::GlCompositor::new_with_vm(vm, w, h)?;
+    let (codec, surface) = match open_encoder_rgba(cfg, w, h) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    // Start the render thread and attach the encoder surface, retrying the
+    // attach like the old Stage 2 did: the window may still be closing when
+    // the first attach runs (BAD_ALLOC on a loaded emulator, 2026-12-02).
+    let setup = (|| -> Result<(), String> {
+        g.start()?;
+        let mut last_err = String::new();
+        for attempt in 1..=3 {
+            match g.attach_window(surface) {
+                Ok(()) => {
+                    last_err.clear();
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
+                    log::warn(&format!(
+                        "timestamp overlay: attach attempt {attempt}/3 failed: {last_err}"
+                    ));
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            }
+        }
+        if !last_err.is_empty() {
+            return Err(last_err);
+        }
+        Ok(())
+    })();
+    if let Err(e) = setup {
+        let _ = g.detach_window();
+        g.stop();
+        drop(g);
+        AMediaCodec_stop(codec);
+        AMediaCodec_delete(codec);
+        ANativeWindow_release(surface);
+        return Err(e);
+    }
+    let mut sess = match Session::build(
+        dev,
+        g.camera_window(),
+        preview.current(),
+        ACameraDevice_request_template::TEMPLATE_RECORD,
+        slot,
+        preview_size,
+    ) {
+        Some(s) => s,
+        None => {
+            let _ = g.detach_window();
+            g.stop();
+            drop(g);
+            AMediaCodec_stop(codec);
+            AMediaCodec_delete(codec);
+            ANativeWindow_release(surface);
+            return Err("capture session build for overlay failed".into());
+        }
+    };
+    if sess.start_repeating() != 0 {
+        sess.close();
+        let _ = g.detach_window();
+        g.stop();
+        drop(g);
+        AMediaCodec_stop(codec);
+        AMediaCodec_delete(codec);
+        ANativeWindow_release(surface);
+        return Err("setRepeatingRequest rejected for overlay session".into());
+    }
+    let before = stats.frames_for(tag);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut vfmt: *mut AMediaFormat = std::ptr::null_mut();
+    let mut no_seg: Option<Seg> = None;
+    while std::time::Instant::now() < deadline
+        && stats.frames_for(tag) == before
+        && !stop.load(Ordering::Acquire)
+    {
+        ALooper_pollOnce(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        pump_video(
+            codec,
+            &mut vfmt,
+            std::ptr::null_mut(),
+            &mut no_seg,
+            cfg,
+            dir,
+            tag,
+            stats,
+            ENCODE_PROBE_WAIT_US,
+            false,
+        );
+    }
+    if stats.frames_for(tag) > before {
+        sess.mark_proved();
+        log::info(&format!(
+            "{} camera: compositor-first session flowing at {}x{}",
+            tag, w, h
+        ));
+        Ok((codec, surface, sess, (w, h), vfmt, g))
+    } else {
+        log::warn(&format!(
+            "{} camera: compositor-first session produced no frames in 3s — falling back to direct recording",
+            tag
+        ));
+        sess.close();
+        let _ = sess.wait_closed(1000);
+        let _ = g.detach_window();
+        g.stop();
+        drop(g);
+        AMediaCodec_stop(codec);
+        AMediaCodec_delete(codec);
+        ANativeWindow_release(surface);
+        Err("compositor session produced no frames".into())
+    }
+}
+
 unsafe fn run_camera(
     cfg: &Cfg,
     cam_id: &str,
@@ -2047,22 +2241,14 @@ unsafe fn run_camera(
 
     // --- preview-only: no encoder, no files, just a live view ----------
     if cfg.preview_only {
-        // Align the SurfaceView's buffer with a size this camera actually advertises. A
-        // window whose geometry the HAL does not support is the difference between a live
-        // view and a rectangle of the background colour.
-        let win = preview.current() as *mut ANativeWindow;
-        if !win.is_null() {
-            if let Some((w, h)) = crate::cams::pick_size(cam_id, cfg.width, cfg.height) {
-                let fmt = ANativeWindow_getFormat(win);
-                let r = ANativeWindow_setBuffersGeometry(win, w, h, if fmt <= 0 { 0 } else { fmt });
-                if (w, h) != (cfg.width, cfg.height) || r != 0 {
-                    log::info(&format!(
-                        "preview window geometry {}x{} (requested {}x{}, format {}, status {})",
-                        w, h, cfg.width, cfg.height, fmt, r
-                    ));
-                }
-            }
-        }
+        // The preview window's buffer size is fixed at 16:9 (see
+        // set_preview_geometry): a window whose geometry the HAL does not
+        // support is the difference between a live view and a rectangle of
+        // the background colour, and a window sized by the view is the
+        // difference between a live view and a stretched one (S23 FE,
+        // 2026-12-05). The geometry is asserted inside Session::build, so
+        // every build and rebuild gets it — not just this first one.
+        let preview_size = crate::util::preview_target_size(&crate::cams::output_sizes(cam_id));
 
         // A session whose only output is a SurfaceView does not configure on every HAL —
         // the emulator's refuses it outright, and the result is a black rectangle with no
@@ -2085,6 +2271,7 @@ unsafe fn run_camera(
             preview.current(),
             ACameraDevice_request_template::TEMPLATE_PREVIEW,
             slot,
+            preview_size,
         ) {
             Some(s) => s,
             None => {
@@ -2170,6 +2357,29 @@ unsafe fn run_camera(
         candidates.push(((*w, *h), ACameraDevice_request_template::TEMPLATE_PREVIEW));
     }
 
+    // The preview window's buffer size, fixed at 16:9 for every session this
+    // camera builds (see set_preview_geometry).
+    let preview_size = crate::util::preview_target_size(&crate::cams::output_sizes(cam_id));
+
+    // --- compositor-first: EGL timestamp burn-in without the switch ----
+    // When the overlay is on, the camera feeds the compositor's
+    // SurfaceTexture and GL draws each frame (plus the stamp) into the
+    // encoder — but until now that only happened in Stage 2, AFTER a direct
+    // probe session had already started the camera into the encoder: the
+    // probe session was closed, a fresh RGBA encoder built, EGL attached
+    // and the session rebuilt, and the preview froze through both
+    // handovers (S23 FE, 2026-12-05: ~1 s timestamp-off, ~2 s+ timestamp-on,
+    // back camera last). The switch also changed the PTS regime (direct
+    // frames on the encoder's arrival-time clock, composited frames on
+    // SENSOR_TIMESTAMP), which is what the warm-up stub and PR #26's discard
+    // were about. So try the compositor path FIRST: one session, built
+    // directly on the compositor's camera window, probed the same way the
+    // direct path is. If it fails — EGL setup, attach, or no frames within
+    // 3 s — fall through to the direct probe below, and the recording goes
+    // direct without a stamp, which is the documented best-effort behaviour
+    // ("a missing stamp must never mean a missing recording"). The
+    // mid-recording GL-error and stall fallbacks below are unchanged.
+    let mut compositor: Option<crate::gl::GlCompositor> = None;
     let mut chosen: Option<(
         *mut AMediaCodec,
         *mut ANativeWindow,
@@ -2178,102 +2388,136 @@ unsafe fn run_camera(
         *mut AMediaFormat,
         Option<Seg>,
     )> = None;
-    let mut last_err = "encoder setup failed".to_string();
-    let total = candidates.len();
-    for (ci, ((w, h), template)) in candidates.into_iter().enumerate() {
-        let is_last = ci + 1 == total;
-        let (codec, surface) = match open_encoder(cfg, w, h) {
-            Ok(v) => v,
-            Err(e) => {
-                last_err = format!("{} at {}x{}", e, w, h);
-                continue;
+    if cfg.timestamp_overlay {
+        match try_compositor_first(
+            cfg,
+            cam_id,
+            tag,
+            dir,
+            dev,
+            preview,
+            stats,
+            stop,
+            preview_size,
+        ) {
+            Ok((codec, surface, sess, used, vfmt, g)) => {
+                compositor = Some(g);
+                chosen = Some((codec, surface, sess, used, vfmt, None));
             }
-        };
-        let sess = match Session::build(dev, surface, preview.current(), template, slot) {
-            Some(s) => s,
-            None => {
+            Err(e) => {
+                log::warn(&format!(
+                    "timestamp overlay unavailable: {} — recording direct",
+                    e
+                ));
+            }
+        }
+    }
+    // The direct probe's failure message, for the no-camera error below.
+    let mut last_err = "encoder setup failed".to_string();
+    if chosen.is_none() {
+        let total = candidates.len();
+        for (ci, ((w, h), template)) in candidates.into_iter().enumerate() {
+            let is_last = ci + 1 == total;
+            let (codec, surface) = match open_encoder(cfg, w, h) {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = format!("{} at {}x{}", e, w, h);
+                    continue;
+                }
+            };
+            let sess = match Session::build(
+                dev,
+                surface,
+                preview.current(),
+                template,
+                slot,
+                preview_size,
+            ) {
+                Some(s) => s,
+                None => {
+                    ANativeWindow_release(surface);
+                    AMediaCodec_stop(codec);
+                    AMediaCodec_delete(codec);
+                    last_err = format!("capture session setup failed at {}x{}", w, h);
+                    continue;
+                }
+            };
+            let mut sess = sess;
+            let rep = sess.start_repeating();
+            if rep != 0 {
+                sess.close();
                 ANativeWindow_release(surface);
                 AMediaCodec_stop(codec);
                 AMediaCodec_delete(codec);
-                last_err = format!("capture session setup failed at {}x{}", w, h);
+                last_err = format!("setRepeatingRequest rejected at {}x{} (status {})", w, h, rep);
                 continue;
             }
-        };
-        let mut sess = sess;
-        let rep = sess.start_repeating();
-        if rep != 0 {
-            sess.close();
-            ANativeWindow_release(surface);
-            AMediaCodec_stop(codec);
-            AMediaCodec_delete(codec);
-            last_err = format!("setRepeatingRequest rejected at {}x{} (status {})", w, h, rep);
-            continue;
-        }
 
-        // Give the pipeline eight seconds to produce one frame. A software-rendered
-        // emulator on two cores can be slow to start, and a real phone that advertises
-        // a size it cannot stream would otherwise record silence indefinitely.
-        // Per-camera counter: the global one is shared, so this thread's
-        // probe used to exit the moment the OTHER camera produced a frame
-        // and then logged "frames flowing" for a pipeline that had
-        // delivered nothing of its own.
-        let before = stats.frames_for(tag);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        let mut probe_vfmt: *mut AMediaFormat = std::ptr::null_mut();
-        let mut probe_seg: Option<Seg> = None;
-        while std::time::Instant::now() < deadline
-            && stats.frames_for(tag) == before
-            && !stop.load(Ordering::Acquire)
-        {
-            ALooper_pollOnce(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-            pump_video(
-                codec,
-                &mut probe_vfmt,
-                std::ptr::null_mut(),
-                &mut probe_seg,
-                cfg,
-                dir,
-                tag,
-                stats,
-                ENCODE_PROBE_WAIT_US,
-                false,
-            );
-        }
-        let got_frames = stats.frames_for(tag) > before;
-        if got_frames {
-            sess.mark_proved();
-        }
-
-        if !got_frames && !is_last {
-            log::warn(&format!(
-                "{} camera: no frames at {}x{} with {:?} — retrying",
-                tag, w, h, template
-            ));
-            if let Some(s) = probe_seg.take() {
-                s.close(stats);
+            // Give the pipeline eight seconds to produce one frame. A software-rendered
+            // emulator on two cores can be slow to start, and a real phone that advertises
+            // a size it cannot stream would otherwise record silence indefinitely.
+            // Per-camera counter: the global one is shared, so this thread's
+            // probe used to exit the moment the OTHER camera produced a frame
+            // and then logged "frames flowing" for a pipeline that had
+            // delivered nothing of its own.
+            let before = stats.frames_for(tag);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            let mut probe_vfmt: *mut AMediaFormat = std::ptr::null_mut();
+            let mut probe_seg: Option<Seg> = None;
+            while std::time::Instant::now() < deadline
+                && stats.frames_for(tag) == before
+                && !stop.load(Ordering::Acquire)
+            {
+                ALooper_pollOnce(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+                pump_video(
+                    codec,
+                    &mut probe_vfmt,
+                    std::ptr::null_mut(),
+                    &mut probe_seg,
+                    cfg,
+                    dir,
+                    tag,
+                    stats,
+                    ENCODE_PROBE_WAIT_US,
+                    false,
+                );
             }
-            sess.close();
-            ANativeWindow_release(surface);
-            AMediaCodec_stop(codec);
-            AMediaCodec_delete(codec);
-            last_err = format!("camera delivered no frames at {}x{}", w, h);
-            continue;
+            let got_frames = stats.frames_for(tag) > before;
+            if got_frames {
+                sess.mark_proved();
+            }
+
+            if !got_frames && !is_last {
+                log::warn(&format!(
+                    "{} camera: no frames at {}x{} with {:?} — retrying",
+                    tag, w, h, template
+                ));
+                if let Some(s) = probe_seg.take() {
+                    s.close(stats);
+                }
+                sess.close();
+                ANativeWindow_release(surface);
+                AMediaCodec_stop(codec);
+                AMediaCodec_delete(codec);
+                last_err = format!("camera delivered no frames at {}x{}", w, h);
+                continue;
+            }
+            if !got_frames {
+                // Last resort: keep the pipeline rather than giving up, so a slow start
+                // still records. The 15 s stall watchdog reports the truth.
+                log::warn(&format!(
+                    "{} camera: no frames yet at {}x{} with {:?} — keeping the pipeline open",
+                    tag, w, h, template
+                ));
+            } else {
+                log::info(&format!(
+                    "{} camera: frames flowing at {}x{} with {:?}",
+                    tag, w, h, template
+                ));
+            }
+            chosen = Some((codec, surface, sess, (w, h), probe_vfmt, probe_seg));
+            break;
         }
-        if !got_frames {
-            // Last resort: keep the pipeline rather than giving up, so a slow start
-            // still records. The 15 s stall watchdog reports the truth.
-            log::warn(&format!(
-                "{} camera: no frames yet at {}x{} with {:?} — keeping the pipeline open",
-                tag, w, h, template
-            ));
-        } else {
-            log::info(&format!(
-                "{} camera: frames flowing at {}x{} with {:?}",
-                tag, w, h, template
-            ));
-        }
-        chosen = Some((codec, surface, sess, (w, h), probe_vfmt, probe_seg));
-        break;
     }
 
     let (mut codec, mut surface, mut sess, used, mut vfmt, mut seg) = match chosen {
@@ -2284,232 +2528,6 @@ unsafe fn run_camera(
             return Err(last_err);
         }
     };
-
-    // --- Stage 2: EGL timestamp burn-in --------------------------------
-    // When the overlay is on, the camera feeds a SurfaceTexture and the GL
-    // compositor draws each frame (plus the timestamp stamp) into the
-    // encoder's input surface. Any setup failure falls back to the direct
-    // path — a missing stamp must never mean a missing recording, and
-    // setup fallback does not set stats.error.
-    //
-    // Ordering is the whole fix (S23 FE, 2026-12-01): the probe session
-    // above built a capture session with the encoder surface as its
-    // output target and was streaming into it. A native window has
-    // exactly one producer, so eglCreateWindowSurface on that already
-    // connected window failed BAD_MATCH (0x300d) on every config, and
-    // the failed attach's setBuffersGeometry calls had already rewritten
-    // the encoder surface's format — after which the back camera in
-    // both-mode never produced another frame ("capture session closed
-    // without ever delivering a frame", only the front file saved).
-    // So: close the probe session BEFORE attaching, never touch the
-    // encoder window's geometry (see gl.rs), and on attach failure
-    // rebuild the encoder from scratch rather than trusting a surface
-    // an EGL attempt may have half-connected. The fallback is per
-    // camera: one camera's overlay failure must never kill the other
-    // camera's recording.
-    let mut compositor: Option<crate::gl::GlCompositor> = None;
-    if cfg.timestamp_overlay {
-        match crate::JAVA_VM.get() {
-            Some(vm) => match crate::gl::GlCompositor::new_with_vm(vm, used.0, used.1) {
-                Ok(mut g) => {
-                    // Disconnect the probe session from the encoder
-                    // surface before EGL tries to connect to it.
-                    sess.close();
-                    // close() is asynchronous: wait for onClosed before
-                    // EGL connects, or the window is still owned by the
-                    // camera when eglCreateWindowSurface runs — BAD_ALLOC
-                    // (0x3003) on SwiftShader, BAD_MATCH (0x300d) on some
-                    // HALs.
-                    if !sess.wait_closed(1000) {
-                        log::warn("timestamp overlay: probe session did not report closed within 1s — attaching anyway");
-                    }
-                    // Fresh encoder for the compositor phase. The probe
-                    // encoder carried the camera's YUV frames; forcing
-                    // its surface to RGBA for EGL afterwards makes the
-                    // encoder misread RGBA as YUV (horizontal stripe
-                    // corruption, no camera image, no stamp — S23 FE,
-                    // 2026-12-02). The fresh encoder's first buffers
-                    // are the compositor's RGBA frames, so the codec
-                    // converts them correctly. The probe encoder is
-                    // discarded here; the recording loop opens the first
-                    // segment on composited frames only.
-                    let mut fresh_ok = true;
-                    match open_encoder_rgba(cfg, used.0, used.1) {
-                        Ok((nc, nsurf)) => {
-                            AMediaCodec_stop(codec);
-                            AMediaCodec_delete(codec);
-                            ANativeWindow_release(surface);
-                            codec = nc;
-                            surface = nsurf;
-                            // The output format belongs to the dead codec;
-                            // the fresh one reports its own.
-                            vfmt = std::ptr::null_mut();
-                        }
-                        Err(e) => {
-                            log::warn(&format!(
-                                "timestamp overlay unavailable: fresh RGBA encoder failed: {e}"
-                            ));
-                            fresh_ok = false;
-                        }
-                    }
-                    let setup = if fresh_ok {
-                        (|| -> Result<(), String> {
-                            g.start()?;
-                            // The window may still be closing when the
-                            // first attach runs (BAD_ALLOC on a loaded
-                            // emulator, 2026-12-02) — retry instead of
-                            // losing the overlay for the whole run.
-                            let mut last_err = String::new();
-                            for attempt in 1..=3 {
-                                match g.attach_window(surface) {
-                                    Ok(()) => {
-                                        last_err.clear();
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        last_err = e;
-                                        log::warn(&format!(
-                                            "timestamp overlay: attach attempt {attempt}/3 failed: {last_err}"
-                                        ));
-                                        std::thread::sleep(
-                                            std::time::Duration::from_millis(300),
-                                        );
-                                    }
-                                }
-                            }
-                            if !last_err.is_empty() {
-                                return Err(last_err);
-                            }
-                            if !sess.rebuild(dev, g.camera_window(), preview.current()) {
-                                return Err("capture session rebuild for overlay failed".into());
-                            }
-                            Ok(())
-                        })()
-                    } else {
-                        Err("fresh RGBA encoder failed".into())
-                    };
-                    match setup {
-                        Ok(()) => compositor = Some(g),
-                        Err(e) => {
-                            log::warn(&format!("timestamp overlay unavailable: {}", e));
-                            let _ = g.detach_window();
-                            g.stop();
-                            drop(g);
-                            // Rebuild the encoder from scratch: the failed
-                            // EGL attach may have left the surface
-                            // half-connected, and a poisoned surface is
-                            // exactly what froze the back camera in
-                            // both-mode. A fresh encoder + fresh direct
-                            // session costs a few hundred ms at start and
-                            // only runs on this failure path.
-                            AMediaCodec_stop(codec);
-                            AMediaCodec_delete(codec);
-                            ANativeWindow_release(surface);
-                            match open_encoder(cfg, used.0, used.1) {
-                                Ok((nc, nsurf)) => {
-                                    codec = nc;
-                                    surface = nsurf;
-                                    vfmt = std::ptr::null_mut();
-                                }
-                                Err(e2) => {
-                                    ACameraDevice_close(dev);
-                                    ACameraManager_delete(mgr);
-                                    return Err(format!(
-                                        "overlay setup failed ({e}) and encoder rebuild failed: {e2}"
-                                    ));
-                                }
-                            }
-                            if !sess.rebuild(dev, surface, preview.current()) {
-                                ACameraDevice_close(dev);
-                                ACameraManager_delete(mgr);
-                                return Err(format!(
-                                    "overlay setup failed and direct session could not be restored: {}",
-                                    e
-                                ));
-                            }
-                            log::info(&format!(
-                                "{} camera: overlay unavailable, recording direct on a rebuilt encoder",
-                                tag
-                            ));
-                            // Prove the rebuilt pipeline before trusting it:
-                            // the 8ba258cd fallback rebuilt and then recorded
-                            // nothing for the whole run (back camera, both
-                            // mode) with no warning until close. Per-camera
-                            // counter again — the global one would be
-                            // satisfied by the other camera's frames.
-                            let rb_before = stats.frames_for(tag);
-                            let rb_deadline = std::time::Instant::now()
-                                + std::time::Duration::from_secs(3);
-                            while std::time::Instant::now() < rb_deadline
-                                && stats.frames_for(tag) == rb_before
-                                && !stop.load(Ordering::Acquire)
-                            {
-                                ALooper_pollOnce(
-                                    0,
-                                    std::ptr::null_mut(),
-                                    std::ptr::null_mut(),
-                                    std::ptr::null_mut(),
-                                );
-                                pump_video(
-                                    codec,
-                                    &mut vfmt,
-                                    std::ptr::null_mut(),
-                                    &mut seg,
-                                    cfg,
-                                    dir,
-                                    tag,
-                                    stats,
-                                    ENCODE_PROBE_WAIT_US,
-                                    false,
-                                );
-                            }
-                            if stats.frames_for(tag) > rb_before {
-                                log::info(&format!(
-                                    "{} camera: rebuilt encoder frames flowing",
-                                    tag
-                                ));
-                            } else {
-                                log::warn(&format!(
-                                    "{} camera: rebuilt encoder produced no frames in 3s — recording continues direct, first segment may not open",
-                                    tag
-                                ));
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::warn(&format!("timestamp overlay unavailable: {}", e));
-                }
-            },
-            None => {
-                log::warn("timestamp overlay unavailable: no JavaVM captured");
-            }
-        }
-    }
-
-    // The compositor switch changes the PTS regime (direct-phase frames
-    // still queued in the encoder vs camera-timestamped composited
-    // frames). Drop the leftovers before the recording loop opens the
-    // first segment on one — see drain_encoder_output.
-    if compositor.is_some() {
-        let dropped = drain_encoder_output(codec, &mut vfmt);
-        if dropped > 0 {
-            log::info(&format!(
-                "timestamp overlay: dropped {} pre-switch encoder frame(s) so the first segment starts on composited timestamps",
-                dropped
-            ));
-        }
-        // The drained leftovers held the probe keyframe, and a segment
-        // that opens on a P-frame shows garbage until the next keyframe
-        // (1 s interval). Ask for a fresh one; best effort, ignored on
-        // codecs that do not honour it. The key is a plain string so no
-        // API-31 symbol is referenced (minSdk 26).
-        let key = CString::new("request-sync").unwrap_or_else(|_| CString::new("").unwrap());
-        let fmt = AMediaFormat_new();
-        AMediaFormat_setInt32(fmt, key.as_ptr(), 0);
-        let _ = AMediaCodec_setParameters(codec, fmt);
-        AMediaFormat_delete(fmt);
-    }
 
     if used != (cfg.width, cfg.height) {
         stats.set_error(format!(
@@ -2610,6 +2628,11 @@ unsafe fn run_camera(
         // docs — so the second camera in `both` mode is never blocked
         // here while the first one records.
         repair_sweep(dir, stats);
+
+        // The first segment must open on a keyframe (see the gate in
+        // pump_video): ask for one now, so the loop's first frame is it
+        // instead of a P-frame the segment would have to wait out.
+        request_keyframe(codec);
 
         let recording_started = std::time::Instant::now();
         let mut stall_logged = false;

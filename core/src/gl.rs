@@ -1329,6 +1329,22 @@ fn pump_frame(env: &mut JNIEnv, state: &mut GlState) -> Result<(), String> {
         }
     };
 
+    // No camera frame yet: getTimestamp() returns 0 until the first one
+    // arrives, and last_ts starts at -1, so without this the first pump
+    // swaps a black frame with no presentation time set — the encoder
+    // stamps it with its own arrival-time clock while every composited
+    // frame after it carries SENSOR_TIMESTAMP, and the ~30 h gap between
+    // the two clocks (the phone's suspend time) rotated the first segment
+    // after 2 frames (S23 FE, 2026-12-04; PR #26's discard papered over
+    // it). Do not swap anything until the first real frame: the encoder's
+    // first frame is then a camera-timestamped composited one, and there
+    // is no stub to discard. The 1 ms sleep keeps the render thread from
+    // spinning while it waits.
+    if ts <= 0 {
+        thread::sleep(Duration::from_millis(1));
+        return Ok(());
+    }
+
     // 2. Pick up a fresh stamp if Java rendered one. latest() is shared,
     // not consumed, so both compositors in `both` mode see every bitmap.
     // Only a bitmap this compositor has not uploaded yet marks it dirty.
