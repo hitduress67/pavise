@@ -254,13 +254,24 @@ fi
 dump_tree() {
   # uiautomator refuses to dump while the window keeps changing ("could not get idle state"), and
 # this app updates a timer every second — so retry, and say so when it never worked.
+  # Two traps here, both bitten in the gallery section: a failed dump leaves NO file on the
+  # device, so the pull must not leave the previous dump behind (a stale tree has no dialog
+  # in it, and the test then reports a missing button that was never looked for); and a dump
+  # taken mid-transition can come back nearly empty (a handful of nodes, no skipped children)
+  # while still containing "<node". So the local file is removed first and the pulled tree
+  # must hold a real screenful of nodes before it counts.
   for attempt in 1 2 3; do
+    rm -f ui.xml
     adb shell rm -f /sdcard/ui.xml >/dev/null 2>&1 || true
     timeout 25 adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
     adb pull /sdcard/ui.xml ui.xml >/dev/null 2>&1 || true
-    if grep -q "<node" ui.xml 2>/dev/null; then
+    nodes=$(grep -o "<node" ui.xml 2>/dev/null | wc -l | tr -d ' ')
+    # A real screen holds the app's own nodes; a dump taken mid-transition
+    # can come back as just the status bar, which has none of them.
+    if [ "${nodes:-0}" -ge 10 ] && grep -q "com.pavise.dashcam" ui.xml 2>/dev/null; then
       return 0
     fi
+    echo "  tree attempt $attempt gave only ${nodes:-0} nodes; retrying"
     sleep 2
   done
   echo "  WARN: the accessibility tree could not be read (uiautomator dump failed 3x)"
@@ -882,10 +893,21 @@ tap_button() {   # $1 = exact dialog-button text, $2 = logcat pattern that prove
 }
 # has_button: like tap_button, but only checks the button is in the tree —
 # used to prove a dialog really opened before the test starts typing in it.
+# Retries on fresh dumps: one dump taken mid-transition can come back nearly
+# empty, and a single empty tree must not condemn the dialog.
 has_button() {   # $1 = exact dialog-button text
-  dump_tree
-  xy=$(python3 scripts/find_button.py ui.xml "$1" 2>/dev/null || true)
-  [ -n "$xy" ]
+  for attempt in 1 2 3; do
+    dump_tree || continue
+    xy=$(python3 scripts/find_button.py ui.xml "$1" 2>/dev/null || true)
+    if [ -n "$xy" ]; then
+      return 0
+    fi
+    echo "  no \"$1\" button in the tree (attempt $attempt)"
+    sleep 2
+  done
+  safe=$(echo "$1" | tr ' ' '_' | tr -cd 'A-Za-z0-9_')
+  cp ui.xml "ui-failed-${safe}.xml" 2>/dev/null || true
+  return 1
 }
 adb shell am force-stop "$PKG" >/dev/null 2>&1
 adb shell am start -W -n "$PKG/.RecordingsActivity" >/dev/null 2>&1
@@ -932,9 +954,14 @@ if [ "$GALLERY_FAIL" = "0" ]; then
   elif tap_label "Rename" ""; then
     sleep 2
     # Prove the dialog (and its confirm button) are really there before
-    # typing: if the button is missing with the keyboard still down, the
-    # dialog itself is broken, not the typing.
-    if ! has_button "Rename clip"; then
+    # typing. Check the title too: if the title is in the tree but the
+    # button is not, the button is genuinely missing; if neither is there,
+    # the tree itself is stale or empty and the dialog was never looked at.
+    title_xy=$(find_label "Rename this clip" || true)
+    if [ -z "$title_xy" ]; then
+      echo "FAIL: rename dialog did not appear in the accessibility tree"
+      GALLERY_FAIL=1
+    elif ! has_button "Rename clip"; then
       echo "FAIL: rename dialog opened but its confirm button is missing"
       GALLERY_FAIL=1
     elif xy=$(find_label "$BASE" || true); [ -z "$xy" ]; then
