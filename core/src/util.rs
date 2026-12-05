@@ -638,6 +638,34 @@ mod tests {
     }
 
     #[test]
+    fn sweep_never_touches_trash_or_saved() {
+        // The retention ring only ever looks at the top-level directory:
+        // a trashed clip and a saved clip must survive even a keep=0 sweep.
+        // This is the invariant Trash (Trash.java) relies on — Delete moves a
+        // clip into Trash/ instead of deleting it, and the loop must never
+        // undo that.
+        let dir = std::env::temp_dir().join(format!("pavise_sweep_trash_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let trash = dir.join("Trash");
+        let saved = dir.join("Saved");
+        fs::create_dir_all(&trash).unwrap();
+        fs::create_dir_all(&saved).unwrap();
+        touch(&trash, "PAVISE_20260101_000000_back.mp4");
+        touch(&saved, "PAVISE_20260101_000000_back.mp4");
+        touch(&dir, "PAVISE_20260101_000000_back.mp4");
+
+        let removed = sweep(&dir, 0, "back", 0);
+        assert_eq!(removed.len(), 1, "only the ring file goes: {:?}", removed);
+        assert!(trash.join("PAVISE_20260101_000000_back.mp4").exists(),
+            "a trashed clip must survive the sweep");
+        assert!(saved.join("PAVISE_20260101_000000_back.mp4").exists(),
+            "a saved clip must survive the sweep");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rotation_kind_needs_both_youth_bounds() {
         // 90 frames is a real (if short) piece of video; 5 s of wall age is
         // a segment that has been open a while. Either bound alone must not

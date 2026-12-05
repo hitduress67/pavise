@@ -8,9 +8,11 @@ import android.graphics.Typeface;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Bundle;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -25,18 +27,23 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Browse, watch, share and delete recordings.
+ * Browse, watch, share, export, rename and delete recordings.
  *
  * Every clip shows a frame from its own video, because a list of timestamps does not tell anyone
- * which file holds the thing that happened. Deleting is a visible button on each row and a
- * "Delete all" in the header — a dashcam fills storage quickly, and digging through a file
- * manager is not a plan.
+ * which file holds the thing that happened. Delete moves a clip to the Trash instead of removing
+ * it on the spot — a dashcam clip deleted in a hurry is often the one that mattered — where it
+ * stays restorable for 30 days. Export saves a copy into the gallery (Movies/Pavise), so the
+ * clip survives uninstall; the loop keeps managing the original.
  */
 public class RecordingsActivity extends Activity {
 
     private LinearLayout list;
-    private TextView summary, empty, deleteAll;
+    private TextView summary, empty, deleteAll, trashBtn, title;
     private File dir;
+    /** Showing the Trash instead of the recordings list. */
+    private boolean showingTrash;
+    /** Clip waiting on the pre-Android-10 save picker (see onActivityResult). */
+    private File pendingExport;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -64,17 +71,38 @@ public class RecordingsActivity extends Activity {
 
         TextView back = Ui.text(this, "‹ Back", 13f, Ui.DIM);
         back.setPadding(0, Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8));
-        back.setOnClickListener(v -> finish());
+        back.setOnClickListener(v -> {
+            if (showingTrash) {
+                showingTrash = false;
+                render();
+            } else {
+                finish();
+            }
+        });
         header.addView(back);
 
-        TextView title = Ui.text(this, "Recordings", 20f, Ui.TEXT);
+        title = Ui.text(this, "Recordings", 20f, Ui.TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         header.addView(title, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        deleteAll = Ui.text(this, "Delete all", 12f, Ui.AMBER);
+        trashBtn = Ui.text(this, "Trash", 12f, Ui.DIM);
+        trashBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
+        trashBtn.setOnClickListener(v -> {
+            showingTrash = true;
+            render();
+        });
+        header.addView(trashBtn);
+
+        deleteAll = Ui.text(this, "Trash all", 12f, Ui.AMBER);
         deleteAll.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), 0, Ui.dp(this, 8));
-        deleteAll.setOnClickListener(v -> confirmDeleteAll());
+        deleteAll.setOnClickListener(v -> {
+            if (showingTrash) {
+                confirmEmptyTrash();
+            } else {
+                confirmDeleteAll();
+            }
+        });
         header.addView(deleteAll);
         root.addView(header);
 
@@ -98,6 +126,9 @@ public class RecordingsActivity extends Activity {
 
     /** Recording files, newest first, ignoring in-flight `.part` files. */
     private List<File> clips() {
+        if (showingTrash) {
+            return Trash.list(this);
+        }
         List<File> out = new ArrayList<>();
         List<File> dirs = new ArrayList<>();
         dirs.add(dir);
@@ -124,6 +155,9 @@ public class RecordingsActivity extends Activity {
     }
 
     private void render() {
+        // Deleted clips older than 30 days leave the Trash whenever the
+        // list renders, so the folder stays bounded without a service.
+        Trash.purgeOld(this);
         list.removeAllViews();
         List<File> files = clips();
 
@@ -131,14 +165,32 @@ public class RecordingsActivity extends Activity {
         for (File f : files) {
             total += f.length();
         }
-        long freeMb = 0;
-        try {
-            android.os.StatFs st = new android.os.StatFs(dir.getAbsolutePath());
-            freeMb = st.getAvailableBytes() / (1024 * 1024);
-        } catch (Throwable ignored) {
+        if (showingTrash) {
+            title.setText("Trash");
+            trashBtn.setVisibility(View.GONE);
+            deleteAll.setText("Empty trash");
+            summary.setText(files.size() + (files.size() == 1 ? " clip in Trash · " : " clips in Trash · ")
+                    + human(total) + "  ·  deleted clips are kept "
+                    + Trash.KEEP_DAYS + " days");
+            empty.setText("Trash is empty.\n\nDeleted clips stay here for "
+                    + Trash.KEEP_DAYS + " days, so you can change your mind.");
+        } else {
+            title.setText("Recordings");
+            int trashed = Trash.list(this).size();
+            trashBtn.setVisibility(View.VISIBLE);
+            trashBtn.setText(trashed > 0 ? "Trash (" + trashed + ")" : "Trash");
+            deleteAll.setText("Trash all");
+            long freeMb = 0;
+            try {
+                android.os.StatFs st = new android.os.StatFs(dir.getAbsolutePath());
+                freeMb = st.getAvailableBytes() / (1024 * 1024);
+            } catch (Throwable ignored) {
+            }
+            summary.setText(files.size() + (files.size() == 1 ? " clip · " : " clips · ")
+                    + human(total) + "  ·  " + freeMb + " MB free");
+            empty.setText("Nothing recorded yet.\n\nStart recording from the main screen and "
+                    + "the clips will appear here, newest first.");
         }
-        summary.setText(files.size() + (files.size() == 1 ? " clip · " : " clips · ")
-                + human(total) + "  ·  " + freeMb + " MB free");
         empty.setVisibility(files.isEmpty() ? View.VISIBLE : View.GONE);
         deleteAll.setVisibility(files.isEmpty() ? View.GONE : View.VISIBLE);
 
@@ -204,15 +256,33 @@ public class RecordingsActivity extends Activity {
         card.addView(across);
 
         // The buttons get their own row: squeezed beside a thumbnail on a narrow phone the word
-        // "Delete" wraps to one letter per line.
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setGravity(Gravity.END);
-        buttons.setPadding(0, Ui.dp(this, 6), 0, 0);
-        buttons.addView(smallButton("Play", Ui.ACCENT, v -> play(f)));
-        buttons.addView(smallButton("Share", Ui.DIM, v -> share(f)));
-        buttons.addView(smallButton("Delete", Ui.AMBER, v -> confirmDelete(f)));
-        card.addView(buttons);
+        // "Delete" wraps to one letter per line. Export and Rename get a second row of their
+        // own: five buttons in one row does not fit a 360dp phone.
+        if (showingTrash) {
+            LinearLayout buttons = new LinearLayout(this);
+            buttons.setOrientation(LinearLayout.HORIZONTAL);
+            buttons.setGravity(Gravity.END);
+            buttons.setPadding(0, Ui.dp(this, 6), 0, 0);
+            buttons.addView(smallButton("Restore", Ui.ACCENT, v -> restore(f)));
+            buttons.addView(smallButton("Delete", Ui.AMBER, v -> confirmDeleteForever(f)));
+            card.addView(buttons);
+        } else {
+            LinearLayout buttons = new LinearLayout(this);
+            buttons.setOrientation(LinearLayout.HORIZONTAL);
+            buttons.setGravity(Gravity.END);
+            buttons.setPadding(0, Ui.dp(this, 6), 0, 0);
+            buttons.addView(smallButton("Play", Ui.ACCENT, v -> play(f)));
+            buttons.addView(smallButton("Share", Ui.DIM, v -> share(f)));
+            buttons.addView(smallButton("Delete", Ui.AMBER, v -> confirmDelete(f)));
+            card.addView(buttons);
+            LinearLayout more = new LinearLayout(this);
+            more.setOrientation(LinearLayout.HORIZONTAL);
+            more.setGravity(Gravity.END);
+            more.setPadding(0, Ui.dp(this, 6), 0, 0);
+            more.addView(smallButton("Export", Ui.DIM, v -> exportClip(f)));
+            more.addView(smallButton("Rename", Ui.DIM, v -> renameClip(f)));
+            card.addView(more);
+        }
         card.setOnClickListener(v -> play(f));
         return card;
     }
@@ -265,18 +335,142 @@ public class RecordingsActivity extends Activity {
         }
     }
 
+    private void exportClip(File f) {
+        pendingExport = f;
+        if (!GalleryExport.startExport(this, f)) {
+            pendingExport = null;
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == GalleryExport.REQUEST_EXPORT && pendingExport != null) {
+            GalleryExport.onActivityResult(this, pendingExport, requestCode, resultCode, data);
+            pendingExport = null;
+        }
+    }
+
+    /** Rename a clip, keeping the .mp4 and the kept state. */
+    private void renameClip(final File f) {
+        String name = f.getName();
+        final boolean kept = isProtected(f);
+        String base = name.endsWith(".mp4") ? name.substring(0, name.length() - 4) : name;
+        if (kept) {
+            base = base.replace("_lock", "");
+        }
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT);
+        input.setText(base);
+        input.setSelection(base.length());
+        input.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+        new AlertDialog.Builder(this)
+                .setTitle("Rename this clip")
+                .setMessage(kept
+                        ? "A kept clip stays kept — the loop will still not delete it."
+                        : null)
+                .setView(input)
+                .setPositiveButton("Rename clip", (d, w) -> {
+                    String typed = input.getText().toString().trim();
+                    if (typed.toLowerCase(Locale.US).endsWith(".mp4")) {
+                        typed = typed.substring(0, typed.length() - 4);
+                    }
+                    if (typed.isEmpty() || typed.contains("/") || typed.contains("\\")
+                            || ".".equals(typed) || "..".equals(typed)) {
+                        Toast.makeText(this, "That is not a usable name",
+                                Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (kept && !typed.contains("_lock")) {
+                        typed += "_lock";
+                    }
+                    File target = new File(f.getParentFile(), typed + ".mp4");
+                    if (target.equals(f)) {
+                        return;
+                    }
+                    if (target.exists()) {
+                        Toast.makeText(this, "A clip with that name already exists",
+                                Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    Thumbs.forget(this, f);
+                    if (f.renameTo(target)) {
+                        android.util.Log.i("Pavise", "renamed " + f.getName()
+                                + " to " + target.getName());
+                        Toast.makeText(this, "Renamed", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this, "Could not rename it", Toast.LENGTH_SHORT).show();
+                    }
+                    render();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void restore(File f) {
+        File back = Trash.restore(this, f);
+        if (back != null) {
+            Toast.makeText(this, "Restored", Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(this, "Could not restore it", Toast.LENGTH_SHORT).show();
+        }
+        render();
+    }
+
     private void confirmDelete(final File f) {
         new AlertDialog.Builder(this)
-                .setTitle("Delete this clip?")
+                .setTitle("Move this clip to Trash?")
                 .setMessage(when(f) + " — " + human(f.length())
-                        + (isProtected(f) ? "\n\nThis clip is marked as kept." : ""))
-                .setPositiveButton("Delete", (d, w) -> {
+                        + (isProtected(f) ? "\n\nThis clip is marked as kept." : "")
+                        + "\n\nIt stays restorable for " + Trash.KEEP_DAYS + " days.")
+                .setPositiveButton("Move to Trash", (d, w) -> {
                     Thumbs.forget(this, f);
-                    if (f.delete()) {
+                    if (Trash.trash(this, f) != null) {
+                        Toast.makeText(this, "Moved to Trash", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this, "Could not move it", Toast.LENGTH_SHORT).show();
+                    }
+                    render();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void confirmDeleteForever(final File f) {
+        new AlertDialog.Builder(this)
+                .setTitle("Delete this clip for good?")
+                .setMessage(when(f) + " — " + human(f.length())
+                        + "\n\nIt cannot be restored.")
+                .setPositiveButton("Delete forever", (d, w) -> {
+                    Thumbs.forget(this, f);
+                    if (Trash.deleteForever(f)) {
                         Toast.makeText(this, "Deleted", Toast.LENGTH_SHORT).show();
                     } else {
                         Toast.makeText(this, "Could not delete it", Toast.LENGTH_SHORT).show();
                     }
+                    render();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void confirmEmptyTrash() {
+        List<File> files = Trash.list(this);
+        if (files.isEmpty()) {
+            return;
+        }
+        long bytes = 0;
+        for (File f : files) {
+            bytes += f.length();
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Empty the Trash?")
+                .setMessage(files.size() + (files.size() == 1 ? " clip" : " clips")
+                        + " (" + human(bytes) + ") will be deleted for good.")
+                .setPositiveButton("Empty Trash", (d, w) -> {
+                    int gone = Trash.empty(this);
+                    Toast.makeText(this, "Deleted " + gone + (gone == 1 ? " clip" : " clips"),
+                            Toast.LENGTH_SHORT).show();
                     render();
                 })
                 .setNegativeButton("Cancel", null)
@@ -298,28 +492,29 @@ public class RecordingsActivity extends Activity {
         }
         if (targets.isEmpty()) {
             new AlertDialog.Builder(this)
-                    .setTitle("Nothing to delete")
+                    .setTitle("Nothing to move")
                     .setMessage("Every clip is marked as kept.")
                     .setPositiveButton("OK", null)
                     .show();
             return;
         }
         new AlertDialog.Builder(this)
-                .setTitle("Delete " + targets.size()
-                        + (targets.size() == 1 ? " clip?" : " clips?"))
-                .setMessage(human(bytes) + " will be freed."
+                .setTitle("Move " + targets.size()
+                        + (targets.size() == 1 ? " clip" : " clips") + " to Trash?")
+                .setMessage(human(bytes) + " will move to the Trash, restorable for "
+                        + Trash.KEEP_DAYS + " days."
                         + (kept > 0 ? "\n\n" + kept + " kept clip"
                         + (kept == 1 ? " is" : "s are") + " left alone." : ""))
-                .setPositiveButton("Delete", (d, w) -> {
+                .setPositiveButton("Move to Trash", (d, w) -> {
                     int gone = 0;
                     for (File f : targets) {
                         Thumbs.forget(this, f);
-                        if (f.delete()) {
+                        if (Trash.trash(this, f) != null) {
                             gone++;
                         }
                     }
-                    Toast.makeText(this, "Deleted " + gone + (gone == 1 ? " clip" : " clips"),
-                            Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "Moved " + gone + (gone == 1 ? " clip" : " clips")
+                            + " to Trash", Toast.LENGTH_SHORT).show();
                     render();
                 })
                 .setNegativeButton("Cancel", null)
