@@ -120,6 +120,7 @@ jobs:
             pavise-*.txt
             anr-traces-*.txt
             ui.log
+            ui-failed-*.xml
             smoke-result.txt
           if-no-files-found: warn
 

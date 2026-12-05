@@ -119,9 +119,10 @@ and Pavise recovers it for you next time it starts.
 start and stop recording without opening the app.
 
 **Your recordings, in one place.** Every clip with its date, camera, size
-and duration. Play it in the app, share it, or delete it. Protected clips
-carry a badge. Whole drives can be merged into a single movie without
-re-encoding.
+and duration. Play it in the app, share it, save a copy to the gallery,
+rename it, or move it to the Trash — deleted clips stay restorable for 30
+days. Protected clips carry a badge. Whole drives can be merged into a
+single movie without re-encoding.
 
 **PIN lock.** Recording continues while the app is locked, and the preview
 stays hidden behind the PIN.

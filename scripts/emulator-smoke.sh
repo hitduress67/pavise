@@ -254,16 +254,27 @@ fi
 dump_tree() {
   # uiautomator refuses to dump while the window keeps changing ("could not get idle state"), and
 # this app updates a timer every second — so retry, and say so when it never worked.
+  # Two traps here, both bitten in the gallery section: a failed dump leaves NO file on the
+  # device, so the pull must not leave the previous dump behind (a stale tree has no dialog
+  # in it, and the test then reports a missing button that was never looked for); and a dump
+  # taken mid-transition can come back nearly empty (a handful of nodes, no skipped children)
+  # while still containing "<node". So the local file is removed first and the pulled tree
+  # must hold a real screenful of nodes before it counts.
   for attempt in 1 2 3; do
+    rm -f ui.xml
     adb shell rm -f /sdcard/ui.xml >/dev/null 2>&1 || true
     timeout 25 adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
     adb pull /sdcard/ui.xml ui.xml >/dev/null 2>&1 || true
-    if grep -q "<node" ui.xml 2>/dev/null; then
+    nodes=$(grep -o "<node" ui.xml 2>/dev/null | wc -l | tr -d ' ')
+    # A real screen holds the app's own nodes; a dump taken mid-transition
+    # can come back as just the status bar, which has none of them.
+    if [ "${nodes:-0}" -ge 10 ] && grep -q "com.pavise.dashcam" ui.xml 2>/dev/null; then
       return 0
     fi
+    echo "  tree attempt $attempt gave only ${nodes:-0} nodes; retrying" >&2
     sleep 2
   done
-  echo "  WARN: the accessibility tree could not be read (uiautomator dump failed 3x)"
+  echo "  WARN: the accessibility tree could not be read (uiautomator dump failed 3x)" >&2
   return 1
 }
 
@@ -842,6 +853,249 @@ adb shell am start -W -n "$PKG/com.pavise.dashcam.MainActivity" >/dev/null 2>&1
 sleep 6
 dump_logcat relaunch
 
+say "gallery export, trash, rename"
+# The recordings list gained Export / Rename per row and a Trash that keeps
+# deleted clips for 30 days. Drive the real UI: export a clip, rename it,
+# move it to the Trash, restore it, then trash it again and empty the Trash.
+# Each step is verified on disk (adb ls), not by the toast — a toast proves
+# nothing if the file never moved.
+tap_button() {   # $1 = exact dialog-button text, $2 = logcat pattern that proves it worked
+  for attempt in 1 2 3; do
+    # A dialog with a text field leaves the soft keyboard up, and on the
+    # emulator's small screen the keyboard can push the confirm button
+    # below the fold, where uiautomator does not report it. Hide the
+    # keyboard before re-reading the tree (Escape, never Back — Back
+    # would dismiss the dialog).
+    if [ "$attempt" -gt 1 ]; then
+      adb shell input keyevent 111 >/dev/null 2>&1 || true
+      sleep 1
+    fi
+    dump_tree
+    xy=$(python3 scripts/find_button.py ui.xml "$1" 2>/dev/null || true)
+    if [ -n "$xy" ]; then
+      echo "  button \"$1\" at $xy (attempt $attempt)"
+      adb shell input tap $xy
+      sleep 4
+      if [ -z "$2" ] || adb logcat -d -s Pavise:V 2>/dev/null | grep -q "$2"; then
+        return 0
+      fi
+      echo "  \"$1\" was tapped but nothing happened; retrying"
+    else
+      echo "  no \"$1\" button in the tree (attempt $attempt)"
+    fi
+    sleep 2
+  done
+  # Keep the tree that failed, so a later failure can be diagnosed from
+  # the artifact instead of guessed at from the log.
+  safe=$(echo "$1" | tr ' ' '_' | tr -cd 'A-Za-z0-9_')
+  cp ui.xml "ui-failed-${safe}.xml" 2>/dev/null || true
+  return 1
+}
+# has_button: like tap_button, but only checks the button is in the tree —
+# used to prove a dialog really opened before the test starts typing in it.
+# Retries on fresh dumps: one dump taken mid-transition can come back nearly
+# empty, and a single empty tree must not condemn the dialog.
+has_button() {   # $1 = exact dialog-button text
+  for attempt in 1 2 3; do
+    dump_tree || continue
+    xy=$(python3 scripts/find_button.py ui.xml "$1" 2>/dev/null || true)
+    if [ -n "$xy" ]; then
+      return 0
+    fi
+    echo "  no \"$1\" button in the tree (attempt $attempt)"
+    sleep 2
+  done
+  safe=$(echo "$1" | tr ' ' '_' | tr -cd 'A-Za-z0-9_')
+  cp ui.xml "ui-failed-${safe}.xml" 2>/dev/null || true
+  return 1
+}
+adb shell am force-stop "$PKG" >/dev/null 2>&1
+adb shell am start -W -n "$PKG/.RecordingsActivity" >/dev/null 2>&1
+sleep 5
+GALLERY_FAIL=0
+RING_BEFORE=$(adb shell "ls $DIR/*.mp4 2>/dev/null | wc -l" | tr -d ' \r')
+echo "  clips in the ring before: ${RING_BEFORE:-0}"
+if [ "${RING_BEFORE:-0}" -lt 1 ]; then
+  echo "FAIL: no clips to export / trash (recording produced nothing)"
+  GALLERY_FAIL=1
+fi
+# 1) Export: the row's Export button copies the clip into Movies/Pavise.
+if [ "$GALLERY_FAIL" = "0" ]; then
+  if tap_label "Export" "exported .* to Movies/Pavise"; then
+    EXPORTED=0
+    for _ in $(seq 1 6); do
+      sleep 5
+      EXPORTED=$(adb shell "ls /sdcard/Movies/Pavise/*.mp4 2>/dev/null | wc -l" | tr -d ' \r')
+      if [ "${EXPORTED:-0}" -ge 1 ]; then break; fi
+    done
+    echo "  exported copies in Movies/Pavise: ${EXPORTED:-0}"
+    if [ "${EXPORTED:-0}" -lt 1 ]; then
+      echo "FAIL: export logged but no copy appeared in Movies/Pavise"
+      GALLERY_FAIL=1
+    fi
+    RING_AFTER_EXPORT=$(adb shell "ls $DIR/*.mp4 2>/dev/null | wc -l" | tr -d ' \r')
+    if [ "${RING_AFTER_EXPORT:-0}" != "${RING_BEFORE:-0}" ]; then
+      echo "FAIL: export moved the original instead of copying it (ring ${RING_BEFORE:-0} -> ${RING_AFTER_EXPORT:-0})"
+      GALLERY_FAIL=1
+    fi
+  else
+    echo "FAIL: could not tap Export"
+    GALLERY_FAIL=1
+  fi
+fi
+# 2) Rename: the row's Rename button opens a dialog prefilled with the
+# clip's name; append a suffix and confirm. The field is found by class,
+# not by the clip's name: the newest file by `ls -t` and the first row by
+# lastModified can disagree when two segments share a millisecond, so
+# looking the name up from the disk is flaky. The renamed file on disk is
+# the proof, whichever clip it was.
+if [ "$GALLERY_FAIL" = "0" ]; then
+  if tap_label "Rename" ""; then
+    sleep 2
+    # Prove the dialog (and its confirm button) are really there before
+    # typing. Check the title too: if the title is in the tree but the
+    # button is not, the button is genuinely missing; if neither is there,
+    # the tree itself is stale or empty and the dialog was never looked at.
+    title_xy=$(find_label "Rename this clip" || true)
+    if [ -z "$title_xy" ]; then
+      echo "FAIL: rename dialog did not appear in the accessibility tree"
+      GALLERY_FAIL=1
+    elif ! has_button "Rename clip"; then
+      echo "FAIL: rename dialog opened but its confirm button is missing"
+      GALLERY_FAIL=1
+    else
+      dump_tree
+      xy=$(python3 scripts/find_edit.py ui.xml 2>/dev/null || true)
+      if [ -z "$xy" ]; then
+        echo "FAIL: rename dialog did not show a name field"
+        GALLERY_FAIL=1
+      else
+      adb shell input tap $xy
+      sleep 1
+      adb shell input keyevent 123
+      adb shell input text "_renamed"
+      # Hide the keyboard again: on the emulator's small screen it can
+      # push the confirm button below the fold.
+      adb shell input keyevent 111 >/dev/null 2>&1 || true
+      sleep 1
+      if tap_button "Rename clip" "renamed .*_renamed.mp4"; then
+        sleep 2
+        RENAMED=$(adb shell "ls $DIR/*_renamed.mp4 2>/dev/null | wc -l" | tr -d ' \r')
+        if [ "${RENAMED:-0}" -lt 1 ]; then
+          echo "FAIL: rename logged but no *_renamed.mp4 on disk"
+          GALLERY_FAIL=1
+        fi
+      else
+        echo "FAIL: could not confirm the rename"
+        GALLERY_FAIL=1
+      fi
+    fi
+    fi
+  else
+    echo "FAIL: could not tap Rename"
+    GALLERY_FAIL=1
+  fi
+fi
+# 3) Delete moves the clip to the Trash instead of removing it.
+if [ "$GALLERY_FAIL" = "0" ]; then
+  RING_BEFORE_TRASH=$(adb shell "ls $DIR/*.mp4 2>/dev/null | wc -l" | tr -d ' \r')
+  if tap_label "Delete" ""; then
+    sleep 2
+    if tap_button "Move to Trash" "trashed .* (from ring)"; then
+      sleep 2
+      TRASHED=$(adb shell "ls $DIR/Trash/*.mp4 2>/dev/null | wc -l" | tr -d ' \r')
+      RING_NOW=$(adb shell "ls $DIR/*.mp4 2>/dev/null | wc -l" | tr -d ' \r')
+      echo "  trashed: ${TRASHED:-0}, ring now: ${RING_NOW:-0} (was ${RING_BEFORE_TRASH:-0})"
+      if [ "${TRASHED:-0}" -lt 1 ]; then
+        echo "FAIL: trash logged but no file in Trash/"
+        GALLERY_FAIL=1
+      fi
+      if [ "${RING_NOW:-0}" -ge "${RING_BEFORE_TRASH:-0}" ]; then
+        echo "FAIL: the clip is still in the ring after moving to Trash"
+        GALLERY_FAIL=1
+      fi
+    else
+      echo "FAIL: could not confirm Move to Trash"
+      GALLERY_FAIL=1
+    fi
+  else
+    echo "FAIL: could not tap Delete"
+    GALLERY_FAIL=1
+  fi
+fi
+# 4) Restore puts the clip back in the ring.
+if [ "$GALLERY_FAIL" = "0" ]; then
+  if tap_label "Trash (1)" ""; then
+    sleep 2
+    if tap_label "Restore" "restored .* to ring"; then
+      sleep 2
+      RING_NOW=$(adb shell "ls $DIR/*.mp4 2>/dev/null | wc -l" | tr -d ' \r')
+      TRASHED=$(adb shell "ls $DIR/Trash/*.mp4 2>/dev/null | wc -l" | tr -d ' \r')
+      echo "  ring now: ${RING_NOW:-0}, trash now: ${TRASHED:-0}"
+      if [ "${TRASHED:-0}" -gt 0 ]; then
+        echo "FAIL: restore logged but the clip is still in Trash/"
+        GALLERY_FAIL=1
+      fi
+    else
+      echo "FAIL: could not tap Restore"
+      GALLERY_FAIL=1
+    fi
+  else
+    echo "FAIL: could not open the Trash"
+    GALLERY_FAIL=1
+  fi
+fi
+# 5) Empty the Trash deletes for good.
+if [ "$GALLERY_FAIL" = "0" ]; then
+  # Back returns from the Trash view to the recordings list (the system
+  # Back key would finish the activity instead).
+  tap_label "‹ Back" "" || true
+  sleep 2
+  # Clear logcat first: the "trashed" pattern below must prove *this* move,
+  # not match the one from step 3.
+  adb logcat -c
+  if tap_label "Delete" ""; then
+    sleep 2
+    if tap_button "Move to Trash" "trashed "; then
+      sleep 2
+      if tap_label "Trash (1)" ""; then
+        sleep 2
+        # The header "Empty trash" opens the confirm dialog; only then
+        # does the dialog's "Empty Trash" button exist to tap.
+        if tap_label "Empty trash" ""; then
+          sleep 2
+          if tap_button "Empty Trash" "deleted forever "; then
+            sleep 2
+            TRASHED=$(adb shell "ls $DIR/Trash/*.mp4 2>/dev/null | wc -l" | tr -d ' \r')
+            if [ "${TRASHED:-0}" -gt 0 ]; then
+              echo "FAIL: Empty Trash left ${TRASHED:-0} clip(s) behind"
+              GALLERY_FAIL=1
+            else
+              echo "PASS: gallery export, rename, trash, restore and empty trash all worked"
+            fi
+          else
+            echo "FAIL: could not confirm Empty Trash"
+            GALLERY_FAIL=1
+          fi
+        else
+          echo "FAIL: could not tap Empty trash"
+          GALLERY_FAIL=1
+        fi
+      else
+        echo "FAIL: could not open the Trash the second time"
+        GALLERY_FAIL=1
+      fi
+    else
+      echo "FAIL: could not move a second clip to Trash"
+      GALLERY_FAIL=1
+    fi
+  else
+    echo "FAIL: could not tap Delete the second time"
+    GALLERY_FAIL=1
+  fi
+fi
+adb shell am force-stop "$PKG" >/dev/null 2>&1
+
 say "the About screen opens and does not crash"
 adb shell am force-stop "$PKG" >/dev/null 2>&1
 adb shell am start -W -n "$PKG/.AboutActivity" >/dev/null 2>&1
@@ -900,14 +1154,15 @@ fi
 # dumped it, so a failing probe left nothing behind. Keep this run's logcat.
 dump_logcat softpreview
 
-# The recordings-list and About sections run after the assertions block above,
+# The recordings-list, gallery, and About sections run after the assertions block above,
 # so their failures are folded in here, at the end, where they can actually fire.
 if [ "${LISTING_FAIL:-0}" = "1" ]; then FAIL=1; fi
+if [ "${GALLERY_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${ABOUT_FAIL:-0}" = "1" ]; then FAIL=1; fi
 if [ "${SOFT_PREVIEW_FAIL:-0}" = "1" ]; then FAIL=1; fi
 
 {
-  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} GPS=${GPS_FAIL:-0} ROTATION=${ROTATION_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0} NOFRAME=${NOFRAME_FAIL:-0} STRIPE=${STRIPE_FAIL:-0}"
+  echo "failed checks: PREVIEW=${PREVIEW_FAIL:-0} RESUME=${RESUME_FAIL:-0} AUDIO=${AUDIO_FAIL:-0} TIMESTAMP=${TIMESTAMP_FAIL:-0} GPS=${GPS_FAIL:-0} ROTATION=${ROTATION_FAIL:-0} KILL=${KILL_FAIL:-0} LISTING=${LISTING_FAIL:-0} GALLERY=${GALLERY_FAIL:-0} ABOUT=${ABOUT_FAIL:-0} SOFT_PREVIEW=${SOFT_PREVIEW_FAIL:-0} NOFRAME=${NOFRAME_FAIL:-0} STRIPE=${STRIPE_FAIL:-0}"
   echo "engines started: ${STARTED:-0}, segments closed: ${CLOSED:-0}, back segs: ${BACK_SEGS:-0}, front segs: ${FRONT_SEGS:-0}"
   echo "segment tracks: ${TRACKS:-none logged}"
   grep -h "timestamp overlay unavailable\|timestamp overlay: first bitmap received\|timestamp overlay stalled\|fresh RGBA encoder\|EGL window surface attached\|audio priming FAILED\|no segment after 15s\|capture session closed without ever delivering a frame\|repaired \|recovered part stashed" pavise-*.txt 2>/dev/null | tail -20
