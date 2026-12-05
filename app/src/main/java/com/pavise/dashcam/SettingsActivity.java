@@ -555,7 +555,7 @@ public class SettingsActivity extends Activity {
         try {
             return NativeBridge.nativeVersion();
         } catch (Throwable t) {
-            return "0.15.3";
+            return "0.15.4";
         }
     }
 
