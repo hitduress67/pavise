@@ -1057,17 +1057,25 @@ if [ "$GALLERY_FAIL" = "0" ]; then
       sleep 2
       if tap_label "Trash (1)" ""; then
         sleep 2
-        if tap_button "Empty Trash" "deleted forever "; then
+        # The header "Empty trash" opens the confirm dialog; only then
+        # does the dialog's "Empty Trash" button exist to tap.
+        if tap_label "Empty trash" ""; then
           sleep 2
-          TRASHED=$(adb shell "ls $DIR/Trash/*.mp4 2>/dev/null | wc -l" | tr -d ' \r')
-          if [ "${TRASHED:-0}" -gt 0 ]; then
-            echo "FAIL: Empty Trash left ${TRASHED:-0} clip(s) behind"
-            GALLERY_FAIL=1
+          if tap_button "Empty Trash" "deleted forever "; then
+            sleep 2
+            TRASHED=$(adb shell "ls $DIR/Trash/*.mp4 2>/dev/null | wc -l" | tr -d ' \r')
+            if [ "${TRASHED:-0}" -gt 0 ]; then
+              echo "FAIL: Empty Trash left ${TRASHED:-0} clip(s) behind"
+              GALLERY_FAIL=1
+            else
+              echo "PASS: gallery export, rename, trash, restore and empty trash all worked"
+            fi
           else
-            echo "PASS: gallery export, rename, trash, restore and empty trash all worked"
+            echo "FAIL: could not confirm Empty Trash"
+            GALLERY_FAIL=1
           fi
         else
-          echo "FAIL: could not confirm Empty Trash"
+          echo "FAIL: could not tap Empty trash"
           GALLERY_FAIL=1
         fi
       else
