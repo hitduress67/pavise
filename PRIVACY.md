@@ -11,6 +11,10 @@ app collects, what it stores, and what leaves the device.
   and are never uploaded anywhere.
 - Locked and saved clips. Protected clips are kept out of the loop buffer
   and out of auto-delete. They are still only on the device.
+- Exported clips. Export saves a copy into Movies/Pavise in shared storage,
+  where gallery apps can see it and where it survives uninstalling Pavise.
+  The copy is made only when you tap Export; the original stays in the
+  recordings folder and the loop keeps managing it.
 - The engine log, `pavise.log`, in the recording folder. It records
   recording state and errors so a failure can be diagnosed without a
   cable. It is shared only if you choose to share it from the
@@ -39,7 +43,9 @@ app collects, what it stores, and what leaves the device.
 
 Pavise does not request storage permission. It writes to its own storage
 and to folders you pick yourself, and it shares clips through its own
-content provider.
+content provider. Exporting a clip to the gallery uses the system's
+MediaStore, which needs no storage permission on Android 10 and newer; on
+older Android the system save picker asks you where to put the copy.
 
 ## Location, in full
 

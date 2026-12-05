@@ -186,6 +186,11 @@ public class DashcamService extends Service {
             return START_NOT_STICKY;
         }
 
+        // Deleted clips older than 30 days leave the Trash whenever a
+        // recording starts, so it stays bounded even if the user never
+        // opens the recordings list.
+        Trash.purgeOld(this);
+
         startedAt = System.currentTimeMillis();
         recMode = mode;
         recLens = lens;

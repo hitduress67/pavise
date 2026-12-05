@@ -52,7 +52,7 @@ public class PlayerActivity extends Activity {
     private FrameLayout videoBox;
     private LinearLayout root;
     private SeekBar seek;
-    private TextView timeCur, timeTotal, playBtn, titleView, keepBtn;
+    private TextView timeCur, timeTotal, playBtn, titleView, keepBtn, exportBtn;
     private TextView prevBtn, nextBtn, fsBtn;
     private LinearLayout header, controlsRow, navRow;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -68,6 +68,8 @@ public class PlayerActivity extends Activity {
     private boolean userSeeking;
     private boolean fullscreen;
     private boolean controlsVisible = true;
+    /** Clip waiting on the pre-Android-10 save picker (see onActivityResult). */
+    private File pendingExport;
     /** The first load keeps the restored position; later loads start at 0. */
     private boolean firstLoad = true;
     /** Set by loadClip before setVideoURI; read when the player is prepared. */
@@ -127,6 +129,17 @@ public class PlayerActivity extends Activity {
         TextView share = actionButton("Share");
         share.setOnClickListener(v -> shareCurrent());
         header.addView(share);
+
+        exportBtn = actionButton("Export");
+        exportBtn.setOnClickListener(v -> {
+            File f = currentFile();
+            if (f == null) return;
+            pendingExport = f;
+            if (!GalleryExport.startExport(this, f)) {
+                pendingExport = null;
+            }
+        });
+        header.addView(exportBtn);
 
         keepBtn = actionButton("Keep");
         keepBtn.setOnClickListener(v -> toggleKeep());
@@ -543,9 +556,13 @@ public class PlayerActivity extends Activity {
         File f = currentFile();
         if (f == null) {
             keepBtn.setVisibility(View.GONE);
+            // No file in the list means the player was opened on a single
+            // URI from outside: nothing to export either.
+            if (exportBtn != null) exportBtn.setVisibility(View.GONE);
             return;
         }
         keepBtn.setVisibility(View.VISIBLE);
+        if (exportBtn != null) exportBtn.setVisibility(View.VISIBLE);
         boolean kept = f.getName().contains("_lock");
         keepBtn.setText(kept ? "Kept" : "Keep");
         keepBtn.setTextColor(kept ? Ui.ACCENT : Ui.DIM);
@@ -580,11 +597,12 @@ public class PlayerActivity extends Activity {
         final File f = currentFile();
         if (f == null) return;
         new AlertDialog.Builder(this)
-                .setTitle("Delete this clip?")
+                .setTitle("Move this clip to Trash?")
                 .setMessage(currentTitle() + " — " + fmtSize(f.length())
                         + (f.getName().contains("_lock")
-                        ? "\n\nThis clip is marked as kept." : ""))
-                .setPositiveButton("Delete", (d, w) -> deleteCurrent())
+                        ? "\n\nThis clip is marked as kept." : "")
+                        + "\n\nIt stays restorable for " + Trash.KEEP_DAYS + " days.")
+                .setPositiveButton("Move to Trash", (d, w) -> deleteCurrent())
                 .setNegativeButton("Cancel", null)
                 .show();
     }
@@ -600,19 +618,28 @@ public class PlayerActivity extends Activity {
         File f = currentFile();
         if (f == null) return;
         Thumbs.forget(this, f);
-        if (!f.delete()) {
-            Toast.makeText(this, "Could not delete it", Toast.LENGTH_SHORT).show();
+        if (Trash.trash(this, f) == null) {
+            Toast.makeText(this, "Could not move it", Toast.LENGTH_SHORT).show();
             return;
         }
         clipFiles.remove(index);
         clipTitles.remove(index);
-        Toast.makeText(this, "Deleted", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "Moved to Trash", Toast.LENGTH_SHORT).show();
         if (clipFiles.isEmpty()) {
             finish();
             return;
         }
         if (index >= clipFiles.size()) index = clipFiles.size() - 1;
         loadClip(index, true);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == GalleryExport.REQUEST_EXPORT && pendingExport != null) {
+            GalleryExport.onActivityResult(this, pendingExport, requestCode, resultCode, data);
+            pendingExport = null;
+        }
     }
 
     private static String fmt(long ms) {

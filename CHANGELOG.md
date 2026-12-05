@@ -3,6 +3,31 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## Unreleased
+
+**Added**
+
+- **Gallery export.** Each clip now has an Export button in the recordings list and in
+  the player, next to Share. It saves a copy into Movies/Pavise in shared storage, so
+  the clip shows up in gallery apps and survives uninstalling Pavise. The loop keeps
+  managing the original, and exporting never moves it. No storage permission is needed
+  on Android 10 and newer; on older Android the system save picker asks where to put
+  the copy.
+- **Trash.** Delete now moves a clip to the Trash instead of removing it on the spot,
+  where it stays restorable for 30 days and is then purged. The recordings list has a
+  Trash view to restore clips or empty the Trash. Delete-all moves everything
+  unprotected to the Trash, and the retention loop never touches Trash, Saved, or kept
+  clips.
+- **Rename.** Each clip now has a Rename button in the recordings list. Renaming keeps
+  the .mp4 and the kept state, and the thumbnail follows the new name.
+
+**Testing**
+
+- CI is green on main (build both flavours, emulator Record on Android 30/36 and
+  Install Play on Android 30/36). What CI cannot prove, and this release does not
+  claim: how the export, trash, and rename feel in the hand. Those need eyes on the
+  S23 FE.
+
 ## 0.15.3 — the timestamp stops jumping, the preview stops freezing, Start stays on screen
 
 Three fixes for things John reported against 0.15.2 on the Galaxy S23 FE, all from
