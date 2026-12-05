@@ -3,7 +3,7 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
-## Unreleased
+## 0.15.4 — gallery export, Trash, and rename
 
 **Added**
 
