@@ -3,6 +3,28 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.15.6 — the preview corner, fixed at the cause
+
+0.15.5's corner fix did not work on the phone: John found the picture still
+347x195 dp inside its bigger box, top-left rounded only, identical to
+0.15.4. This release fixes the actual cause instead of re-applying the
+same fix.
+
+**Fixed**
+
+- **The preview picture still did not fill its box.** The transform that
+  fits the picture to the box was computed when the view was smaller and
+  never recomputed after the box reached its final size — and the
+  re-asserts added in 0.15.5 never fired on the real resize path: the
+  posted re-assert runs at an unreliable time relative to the layout
+  pass, the 1-second tick never re-rendered, and the box width was
+  computed from two sources that disagreed by 94 px. The row width now
+  comes from the row's own measured width, the transform is re-applied
+  whenever the preview box changes size and unconditionally every
+  second, so a stale fit heals within a second whatever path created
+  it. The rounding itself (uniform 16 dp) was never the problem. Only a
+  test on the phone proves the corner now — the emulator cannot show it.
+
 ## 0.15.5 — the preview fills its box, the front preview stays on, and the audit fixes
 
 Three fixes for things John reported against 0.15.4 on the Galaxy S23 FE, plus the
