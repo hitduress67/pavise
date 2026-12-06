@@ -3,6 +3,45 @@
 All notable changes to Pavise. Versioning is SemVer; `versionCode` increases by one per
 release and never decreases.
 
+## 0.15.5 — the preview fills its box, the front preview stays on, and the audit fixes
+
+Three fixes for things John reported against 0.15.4 on the Galaxy S23 FE, plus the
+thirteen fixes from the Dec 5 thorough audit.
+
+**Fixed**
+
+- **The preview box was rounded on one corner only.** The picture sat top-left
+  inside its box because the transform that fits it was computed when the view was
+  smaller and never recomputed after the view grew. The transform is now
+  re-applied on every size change, so the picture fills the box and all four
+  corners show the same curve.
+- **The front preview disappeared in both mode.** The on-screen preview path only
+  served one camera (the back), so once it took over, the front box stayed black
+  for the session while the back kept working. There is now one preview reader per
+  camera, so the front keeps updating. Recording was never affected — the logs
+  prove both cameras record fine; this was display only.
+- **"0 batches · 0 MB" / "0 CLIPS" next to 3 RECENT thumbnails.** The tiles showed
+  the live engine counters, which reset when the engine stops, while RECENT lists
+  files on disk. The counts now come from the disk list when idle.
+- **The retention sweep could delete the user's own files.** In a shared folder it
+  pruned anything, not just Pavise clips. It now only prunes Pavise clips, and in
+  both mode the kept window is the retention the user asked for, not half of it.
+- **Restarting after the system killed the app lost the user's settings.** It
+  resumed back-only with a 15-minute loop. It now falls back to the saved settings.
+- **Recovered clips were never shown**, the GPS/timestamp switches went stale after
+  a permission change, and an export could come out silent when the first batch
+  was front-only. All three are fixed, along with the remaining audit fixes (the
+  timestamp stamp thread can no longer die silently, Browse files no longer lists
+  logs and live parts as recordings, and the smoke test now fails a genuinely
+  empty segment).
+
+**Testing**
+
+- CI is green on main (build both flavours, emulator Record on Android 30/36 and
+  Install Play on Android 30/36). What CI cannot prove, and this release does not
+  claim: how the previews look or feel in the hand. Those fixes are for what John
+  saw on his phone — they still need his eyes on the S23 FE.
+
 ## 0.15.4 — gallery export, Trash, and rename
 
 **Added**
