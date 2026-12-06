@@ -468,6 +468,15 @@ public class MainActivity extends Activity {
         android.widget.FrameLayout box = new android.widget.FrameLayout(this);
         box.setBackground(Ui.round(Ui.BG, Ui.dp(this, 16)));
         box.setClipToOutline(true);
+        // The box is the thing layoutPreviewBoxes sizes. Re-assert the
+        // transforms whenever IT changes size, not only when the TextureView
+        // does: the TextureView listener alone proved insufficient (S23 FE,
+        // 2026-12-06 — the picture kept a matrix computed for a smaller
+        // view after the box reached its final size). setTransform does not
+        // change layout, so this cannot loop.
+        box.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, orr, ob) -> {
+            if (r - l != orr - ol || b - t != ob - ot) applyPreviewTransforms();
+        });
         TextureView v = new TextureView(this);
         v.setOpaque(true);
         // The transform is computed from the view's size: re-assert it on
@@ -1129,19 +1138,29 @@ public class MainActivity extends Activity {
         if (liveRow != null) liveRow.setVisibility(landscape ? View.GONE : View.VISIBLE);
         if (subText != null) subText.setVisibility(landscape ? View.GONE : View.VISIBLE);
 
-        // Row width and viewport height from the measured ScrollView when it
-        // has been laid out (its padding already includes the system-bars
-        // insets); before first layout fall back to the display size minus
-        // the page padding and ~44 dp of bars, and the post-layout re-run
-        // corrects it.
+        // Row width from the row's own measured width when it has been laid
+        // out — that is the ground truth: it already accounts for the
+        // ScrollView padding AND the root's page padding. The old code took
+        // it from the measured ScrollView width minus only the ScrollView's
+        // padding, forgetting the root's 36 dp, so it overstated the row by
+        // 94 px and the box flip-flopped between the fallback (986 px) and
+        // the measured value (1080 px) depending on which path ran last —
+        // and a resize the transform did not follow left the picture
+        // smaller than its box (S23 FE, 2026-12-06: a 912x514 picture in a
+        // 986x554 box, top-left aligned, rounding on one corner only).
+        // Before first layout fall back to the display size minus the page
+        // padding and ~44 dp of bars; the post-layout re-run corrects it,
+        // and both paths now agree (986 px on this phone).
         int rowW, viewportH;
+        if (previewRow != null && previewRow.getWidth() > 0) {
+            rowW = previewRow.getWidth();
+        } else {
+            rowW = screenW - 2 * Ui.dp(this, Ui.MARGIN);
+        }
         if (scrollView != null && scrollView.getWidth() > 0 && scrollView.getHeight() > 0) {
-            rowW = scrollView.getWidth() - scrollView.getPaddingLeft()
-                    - scrollView.getPaddingRight();
             viewportH = scrollView.getHeight() - scrollView.getPaddingTop()
                     - scrollView.getPaddingBottom();
         } else {
-            rowW = screenW - 2 * Ui.dp(this, Ui.MARGIN);
             viewportH = screenH - Ui.dp(this, 20 + 26 + 44);
         }
         int gapPx = Ui.dp(this, 8);
@@ -1275,8 +1294,18 @@ public class MainActivity extends Activity {
     }
 
     private void applyPreviewTransforms() {
-        applyPreviewTransform(previewBack);
-        applyPreviewTransform(previewFront);
+        // Only a view whose box is visible: a hidden box's TextureView is
+        // never laid out, so it stays 0-size, and applyPreviewTransform
+        // would post an unbounded retry chain for it (the vw <= 0 branch
+        // re-posts on every run). A hidden view has no picture to fix, and
+        // it is transformed when its box becomes visible again (see
+        // applyPreviewVisibility).
+        if (previewBackBox != null && previewBackBox.getVisibility() == View.VISIBLE) {
+            applyPreviewTransform(previewBack);
+        }
+        if (previewFrontBox != null && previewFrontBox.getVisibility() == View.VISIBLE) {
+            applyPreviewTransform(previewFront);
+        }
     }
 
     @Override
@@ -1637,6 +1666,16 @@ public class MainActivity extends Activity {
                 }
             } catch (Throwable ignored) {
             }
+
+            // The transform is computed from the view's size: re-assert it
+            // every second, whatever path left it stale. The tick used to
+            // only re-render on a recording-state change, so a matrix that
+            // went stale after first layout was never healed (S23 FE,
+            // 2026-12-06: a 912x514 picture in a 986x554 box, top-left
+            // aligned, rounding on one corner only). Two setTransform calls
+            // a second are negligible, and applyPreviewTransforms skips
+            // hidden boxes.
+            applyPreviewTransforms();
 
             ui.postDelayed(this, 1000);
         }
